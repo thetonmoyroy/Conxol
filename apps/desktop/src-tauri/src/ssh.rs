@@ -349,6 +349,8 @@ struct SshX11Event {
     error: Option<String>,
 }
 
+type FirewallWorker = Box<dyn FnOnce(Arc<SshConnection>) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send>;
+
 enum SshCommand {
     BranchShell {
         cols: u32,
@@ -372,6 +374,7 @@ enum SshCommand {
     CollectMonitor {
         reply: oneshot::Sender<Result<conxol_ssh::RemoteMonitorSnapshot, String>>,
     },
+    Firewall(FirewallWorker),
     SaveTextFile {
         path: String,
         expected_revision: String,
@@ -810,6 +813,24 @@ impl SshManager {
         auth_events: Channel<SshAuthEvent>,
     ) -> Result<SshConnectResponse, SshManagerError> {
         ssh_diagnostics::scope(DiagnosticOperation::Connect, request.connect_timeout_ms, request.jump_hosts.len(), self.connect_inner(app, vault, request, auth_events)).await
+    }
+
+    pub(crate) async fn run_firewall<T, F, Fut>(
+        &self,
+        terminal_id: &str,
+        operation: F,
+    ) -> Result<T, String>
+    where
+        T: Send + 'static,
+        F: FnOnce(Arc<SshConnection>) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = Result<T, String>> + Send + 'static,
+    {
+        let sender = self.sender(terminal_id).map_err(|error| error.to_string())?;
+        let (reply, response) = oneshot::channel();
+        Self::reserve_command(&sender).map_err(|error| error.to_string())?.send(SshCommand::Firewall(Box::new(move |connection| {
+            Box::pin(async move { let _ = reply.send(operation(connection).await); })
+        })));
+        response.await.map_err(|_| "Firewall inspection was interrupted. Retry on the connected terminal.".to_owned())?
     }
 
     async fn connect_inner(
@@ -1781,6 +1802,7 @@ impl SshManager {
                     | SshCommand::BrowseDirectory { .. }
                     | SshCommand::OpenTextFile { .. }
                     | SshCommand::CollectMonitor { .. }
+                    | SshCommand::Firewall(_)
                     | SshCommand::SaveTextFile { .. }
                     | SshCommand::SaveTextFileAs { .. }
                     | SshCommand::FileOperation { .. }
@@ -1830,6 +1852,7 @@ impl SshManager {
             SshCommand::CollectMonitor { reply } => {
                 let _ = reply.send(Err(reason.into()));
             }
+            SshCommand::Firewall(_) => {}
             SshCommand::FileOperation { reply, .. } => {
                 let _ = reply.send(Err(reason.into()));
             }
@@ -2823,6 +2846,9 @@ fn spawn_session_operation(
     workers: &mut JoinSet<()>,
 ) -> Option<SshCommand> {
     match command {
+        SshCommand::Firewall(operation) => {
+            workers.spawn(operation(connection));
+        }
         SshCommand::BranchShell { cols, rows, reply } => {
             workers.spawn(async move {
                 let result = connection

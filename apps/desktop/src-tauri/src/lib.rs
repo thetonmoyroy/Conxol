@@ -26,6 +26,7 @@ mod diagnostic_history;
 mod output_batch;
 mod serial;
 mod ssh;
+mod firewall;
 mod external_editor;
 mod ssh_trust;
 mod telnet;
@@ -2255,6 +2256,7 @@ pub fn run() {
             app.manage(Mutex::new(snippets));
             app.manage(Mutex::new(macros));
             app.manage(Mutex::new(audit));
+            app.manage(firewall::FirewallConnection::new(data_dir.join("firewall-captures")));
             Ok(())
         })
         .invoke_handler(|invoke| {
@@ -2263,6 +2265,13 @@ pub fn run() {
                 "terminal_window_message" | "terminal_window_return" | "workspace_lock_status" |
                 "workspace_unlock" | "workspace_lock_now" | "workspace_activity" | "clipboard_write_text") {
                 invoke.resolver.reject("Detached terminals cannot access workspace commands.");
+                return true;
+            }
+            if caller.starts_with("firewall-view-") && !matches!(invoke.message.command(),
+                "firewall_window_context" | "firewall_snapshot" | "firewall_elevate" | "firewall_capture" |
+                "firewall_preview_reorder" | "firewall_preview_ufw" | "firewall_claim_prompt" | "workspace_lock_status" | "workspace_unlock" |
+                "workspace_lock_now" | "workspace_activity") {
+                invoke.resolver.reject("Firewall windows cannot access other workspace commands.");
                 return true;
             }
             if caller.starts_with("pptp-browser-")
@@ -2405,6 +2414,14 @@ pub fn run() {
                 external_editor::external_editor_read,
                 external_editor::external_editor_close,
                 ssh_collect_remote_monitor,
+                firewall::firewall_snapshot,
+                firewall::firewall_window_open,
+                firewall::firewall_window_context,
+                firewall::firewall_elevate,
+                firewall::firewall_claim_prompt,
+                firewall::firewall_capture,
+                firewall::firewall_preview_reorder,
+                firewall::firewall_preview_ufw,
                 ssh_save_remote_text_file,
                 ssh_save_remote_text_file_as,
                 ssh_rename_remote,

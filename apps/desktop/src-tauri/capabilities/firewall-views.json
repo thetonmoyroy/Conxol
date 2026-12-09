@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "firewall-views",
+  "description": "Dedicated Firewall windows and workspace lock screen",
+  "windows": ["firewall-view-*"],
+  "permissions": ["core:event:allow-listen", "core:event:allow-unlisten", "core:window:allow-set-title"]
+}

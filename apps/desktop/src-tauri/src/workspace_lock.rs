@@ -467,6 +467,7 @@ pub fn workspace_lock_now(
     state: State<'_, WorkspaceLock>,
 ) -> Result<LockStatus, String> {
     if state.lock_now() {
+        app.state::<crate::firewall::FirewallConnection>().clear_elevation();
         let _ = app.emit("workspace://locked", ());
     }
     state.status()
@@ -496,6 +497,7 @@ pub fn start_idle_monitor(app: tauri::AppHandle) {
         loop {
             tokio::time::sleep(Duration::from_secs(1)).await;
             if app.state::<WorkspaceLock>().lock_if_idle() {
+                app.state::<crate::firewall::FirewallConnection>().clear_elevation();
                 let _ = app.emit("workspace://locked", ());
             }
         }

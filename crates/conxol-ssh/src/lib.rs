@@ -167,6 +167,14 @@ pub enum SshError {
     RemoteMonitorOutputTooLarge,
     #[error("remote monitoring is not supported by this host")]
     RemoteMonitorUnsupported,
+    #[error("Remote firewall command exited with status {0}")]
+    RemoteFirewallCommandFailed(u32),
+    #[error("Remote firewall report is not valid UTF-8")]
+    RemoteFirewallEncoding,
+    #[error("Server sudo authorization failed. Check the password and the account’s sudo policy.")]
+    RemoteFirewallSudoDenied,
+    #[error("The firewall preview is too large for elevated validation")]
+    RemoteFirewallPreviewTooLarge,
     #[error("SFTP operation failed")]
     Sftp(String),
     #[error("SFTP remote path was not found")]
@@ -822,6 +830,10 @@ impl client::Handler for ClientHandler {
 
 pub struct SshConnection {
     handle: Arc<client::Handle<ClientHandler>>,
+    host_key_fingerprint: Option<String>,
+    peer: (String, u16, String),
+    firewall_elevation: Arc<Mutex<Option<Zeroizing<String>>>>,
+    firewall_prompted: std::sync::atomic::AtomicBool,
     connect_timeout: Duration,
     lifecycle: Mutex<ConnectionLifecycle>,
     disconnect_guard: AsyncMutex<()>,
@@ -1183,8 +1195,9 @@ impl SshConnection {
             client::connect(config, (options.host.as_str(), options.port), handler),
         )
         .await;
-        let handle = map_connect_result(connect, observed_fingerprint)?;
-        Self::finish_authenticated(options, handle, None, forwarded_channels, x11_channels).await
+        let handle = map_connect_result(connect, Arc::clone(&observed_fingerprint))?;
+        let fingerprint = lock_observed_fingerprint(&observed_fingerprint).clone();
+        Self::finish_authenticated(options, handle, None, forwarded_channels, x11_channels, fingerprint).await
     }
 
     /// Authenticate over a caller-owned private byte stream, preserving host-key policy.
@@ -1203,8 +1216,9 @@ impl SshConnection {
             client::connect_stream(config, stream, handler),
         )
         .await;
-        let handle = map_connect_result(connect, observed_fingerprint)?;
-        Self::finish_authenticated(options, handle, None, forwarded_channels, x11_channels).await
+        let handle = map_connect_result(connect, Arc::clone(&observed_fingerprint))?;
+        let fingerprint = lock_observed_fingerprint(&observed_fingerprint).clone();
+        Self::finish_authenticated(options, handle, None, forwarded_channels, x11_channels, fingerprint).await
     }
 
     /// Connects through one or more already described jump hosts. Every hop
@@ -1277,13 +1291,15 @@ impl SshConnection {
             client::connect_stream(config, stream, handler),
         )
         .await;
-        let handle = map_connect_result(connect, observed_fingerprint)?;
+        let handle = map_connect_result(connect, Arc::clone(&observed_fingerprint))?;
+        let fingerprint = lock_observed_fingerprint(&observed_fingerprint).clone();
         Self::finish_authenticated(
             options,
             handle,
             Some(upstream),
             forwarded_channels,
             x11_channels,
+            fingerprint,
         )
         .await
     }
@@ -1294,7 +1310,9 @@ impl SshConnection {
         parent: Option<Arc<SshConnection>>,
         forwarded_channels: mpsc::Receiver<SshForwardedChannel>,
         x11_channels: mpsc::Receiver<SshX11Channel>,
+        host_key_fingerprint: Option<String>,
     ) -> Result<Self, SshError> {
+        let peer = (options.host.clone(), options.port, options.credentials.username().to_owned());
         let x11 = options.x11.clone();
         let environment = options.environment.clone();
         let startup_directory = options.startup_directory.clone();
@@ -1334,6 +1352,10 @@ impl SshConnection {
 
         Ok(Self {
             handle: Arc::new(handle),
+            host_key_fingerprint,
+            peer,
+            firewall_elevation: Arc::default(),
+            firewall_prompted: std::sync::atomic::AtomicBool::new(false),
             connect_timeout: options.timeout,
             lifecycle: Mutex::new(lifecycle),
             disconnect_guard: AsyncMutex::new(()),
@@ -1350,6 +1372,26 @@ impl SshConnection {
 
     pub fn state(&self) -> ConnectionState {
         lock_lifecycle(&self.lifecycle).state()
+    }
+
+    pub fn host_key_fingerprint(&self) -> Option<&str> {
+        self.host_key_fingerprint.as_deref()
+    }
+
+    pub fn peer(&self) -> (&str, u16, &str) {
+        (&self.peer.0, self.peer.1, &self.peer.2)
+    }
+
+    pub fn firewall_elevation(&self) -> &Arc<Mutex<Option<Zeroizing<String>>>> {
+        &self.firewall_elevation
+    }
+
+    pub fn claim_firewall_prompt(&self) -> bool {
+        !self.firewall_prompted.swap(true, std::sync::atomic::Ordering::AcqRel)
+    }
+
+    pub fn is_transport_closed(&self) -> bool {
+        self.handle.is_closed()
     }
 
     pub async fn open_shell(&self, cols: u32, rows: u32) -> Result<SshShell, SshError> {
@@ -1462,7 +1504,7 @@ impl SshConnection {
     /// API: the frontend can request monitoring, but cannot provide shell text.
     pub async fn remote_monitor_snapshot(&self) -> Result<RemoteMonitorSnapshot, SshError> {
         let output = self
-            .exec_bounded(REMOTE_MONITOR_COMMAND, REMOTE_MONITOR_OUTPUT_LIMIT)
+            .exec_bounded(REMOTE_MONITOR_COMMAND, None, REMOTE_MONITOR_OUTPUT_LIMIT)
             .await?;
         if let Some(status) = output.exit_status
             && status != 0
@@ -1472,9 +1514,91 @@ impl SshConnection {
         parse_remote_monitor_snapshot(&output.stdout)
     }
 
+    /// Read firewall state using a fixed command on a dedicated exec channel.
+    pub async fn remote_firewall_report(&self, capture_startup: bool, sudo_password: Option<&str>) -> Result<String, SshError> {
+        let command = include_str!("firewall-inspect.sh").replace("\r\n", "\n");
+        let mode = if capture_startup { "1" } else { "0" };
+        let script = format!("CONXOL_FIREWALL_CAPTURE={mode}\n{command}");
+        let sudo = sudo_password.map(sudo_password_line);
+        let shell = format!("/bin/sh -c {}", quote_firewall_arg(&script));
+        let command = if sudo.is_some() { firewall_sudo_command(&shell) } else { shell };
+        let output = self
+            .exec_bounded(command.as_bytes(), sudo.as_ref().map(|line| line.as_slice()), 4 * 1024 * 1024)
+            .await?;
+        if output.exit_status != Some(0) {
+            if sudo.is_some() && output.exit_status.is_some() {
+                return Err(SshError::RemoteFirewallSudoDenied);
+            }
+            return Err(SshError::RemoteFirewallCommandFailed(
+                output.exit_status.unwrap_or(255),
+            ));
+        }
+        String::from_utf8(output.stdout).map_err(|_| SshError::RemoteFirewallEncoding)
+    }
+
+    /// Validate a native-generated nftables JSON batch without changing kernel rules.
+    pub async fn check_firewall_batch(&self, batch: &str, sudo_password: Option<&str>) -> Result<Option<String>, SshError> {
+        const CHECK: &str = "/bin/sh -c 'export LC_ALL=C; if [ \"$(/usr/bin/id -u)\" = 0 ]; then exec /usr/sbin/nft -j -c -f -; else exec /usr/bin/sudo -n -- /usr/sbin/nft -j -c -f -; fi'";
+        const AUTHORIZED: &str = "__CONXOL_SUDO_AUTHORIZED__";
+        let sudo = sudo_password.map(sudo_password_line);
+        // Keep sudo's stdin reserved for the secret, including with NOPASSWD policies.
+        let elevated;
+        let (command, input) = if let Some(line) = &sudo {
+            // Reserve status 1 for sudo authorization failure.
+            let script = format!("export LC_ALL=C; printf '%s\\n' '{AUTHORIZED}'; printf '%s' \"$1\" | /usr/sbin/nft -j -c -f - || exit 10");
+            let shell = format!("/bin/sh -c {} sh {}",
+                quote_firewall_arg(&script), quote_firewall_arg(batch));
+            if shell.len() > 60 * 1024 {
+                return Err(SshError::RemoteFirewallPreviewTooLarge);
+            }
+            elevated = firewall_sudo_command(&shell);
+            (elevated.as_str(), line.as_slice())
+        } else {
+            (CHECK, batch.as_bytes())
+        };
+        let output = self
+            .exec_bounded(command.as_bytes(), Some(input), 64 * 1024)
+            .await?;
+        if sudo.is_some() && !output.stdout.starts_with(AUTHORIZED.as_bytes()) {
+            return Err(SshError::RemoteFirewallSudoDenied);
+        }
+        match output.exit_status {
+            Some(0) => Ok(None),
+            Some(status) => {
+                let message = String::from_utf8_lossy(&output.stderr);
+                Ok(Some(format!("nftables check exited with {status}. {}", message.trim())))
+            }
+            None => Err(SshError::RemoteFirewallCommandFailed(255)),
+        }
+    }
+
+    /// Check typed UFW rule arguments without changing server configuration.
+    pub async fn check_ufw_rule(&self, args: &[String], sudo_password: Option<&str>) -> Result<Option<String>, SshError> {
+        const AUTHORIZED: &str = "__CONXOL_SUDO_AUTHORIZED__";
+        let args = args.iter().map(|value| quote_firewall_arg(value)).collect::<Vec<_>>().join(" ");
+        let sudo = sudo_password.map(sudo_password_line);
+        let command = if sudo.is_some() {
+            let script = format!("export LC_ALL=C; printf '%s\\n' '{AUTHORIZED}'; /usr/sbin/ufw --dry-run \"$@\" </dev/null || exit 10");
+            firewall_sudo_command(&format!("/bin/sh -c {} sh {args}", quote_firewall_arg(&script)))
+        } else {
+            let script = "export LC_ALL=C; if [ \"$(/usr/bin/id -u)\" = 0 ]; then exec /usr/sbin/ufw --dry-run \"$@\"; else exec /usr/bin/sudo -n -- /usr/sbin/ufw --dry-run \"$@\"; fi";
+            format!("/bin/sh -c {} sh {args}", quote_firewall_arg(script))
+        };
+        let output = self.exec_bounded(command.as_bytes(), sudo.as_ref().map(|line| line.as_slice()), 4 * 1024 * 1024).await?;
+        if sudo.is_some() && !output.stdout.starts_with(AUTHORIZED.as_bytes()) {
+            return Err(SshError::RemoteFirewallSudoDenied);
+        }
+        match output.exit_status {
+            Some(0) => Ok(None),
+            Some(status) => Ok(Some(format!("UFW dry-run exited with {status}. {}", String::from_utf8_lossy(&output.stderr).trim()))),
+            None => Err(SshError::RemoteFirewallCommandFailed(255)),
+        }
+    }
+
     async fn exec_bounded(
         &self,
         command: &[u8],
+        input: Option<&[u8]>,
         output_limit: usize,
     ) -> Result<RemoteCommandOutput, SshError> {
         tokio::time::timeout(REMOTE_MONITOR_TIMEOUT, async {
@@ -1487,6 +1611,10 @@ impl SshConnection {
                 .exec(true, command.to_vec())
                 .await
                 .map_err(SshError::Channel)?;
+            if let Some(input) = input {
+                channel.data(input).await.map_err(SshError::Channel)?;
+                channel.eof().await.map_err(SshError::Channel)?;
+            }
             let mut channel = channel;
             let mut stdout = Vec::new();
             let mut stderr = Vec::new();
@@ -1518,7 +1646,7 @@ impl SshConnection {
                     ChannelMsg::ExitStatus {
                         exit_status: status,
                     } => exit_status = Some(status),
-                    ChannelMsg::Eof | ChannelMsg::Close => break,
+                    ChannelMsg::Close => break,
                     _ => {}
                 }
             }
@@ -1533,6 +1661,9 @@ impl SshConnection {
     }
 
     pub async fn disconnect(&self) -> Result<(), SshError> {
+        if let Ok(mut elevation) = self.firewall_elevation.lock() {
+            elevation.take();
+        }
         let _guard = self.disconnect_guard.lock().await;
         let result = self.disconnect_one().await;
         // A broken leaf transport must not keep its otherwise-healthy jump
@@ -1880,6 +2011,25 @@ impl SshConnection {
             .map_err(map_x11_io_error)?;
         Ok(())
     }
+}
+
+fn quote_firewall_arg(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+fn firewall_sudo_command(shell: &str) -> String {
+    // Try the exact command with empty stdin first. A NOPASSWD command could
+    // otherwise inherit the credential stream without sudo consuming it.
+    format!(
+        "/usr/bin/sudo -n -k -- {shell} </dev/null; case $? in 1) exec /usr/bin/sudo -S -k -p '' -- {shell} ;; *) exit $? ;; esac"
+    )
+}
+
+fn sudo_password_line(password: &str) -> Zeroizing<Vec<u8>> {
+    let mut line = Zeroizing::new(Vec::with_capacity(password.len() + 1));
+    line.extend_from_slice(password.as_bytes());
+    line.push(b'\n');
+    line
 }
 
 struct ScpChannel {

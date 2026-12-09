@@ -140,6 +140,7 @@ import {
   Search,
   Server,
   Settings2,
+  Shield,
   ShieldAlert,
   ShieldCheck,
   Star,
@@ -1233,6 +1234,7 @@ function useToolDialog(name: string, active: string | null, setActive: React.Dis
 
 function App() {
   const workspaceSecurity = useWorkspaceLock();
+  const refreshWorkspaceLock = workspaceSecurity.refresh;
   const storeUpdates = useStoreUpdates(workspaceSecurity.status?.locked === false);
   useEffect(() => {
     if (!IS_TAURI) return;
@@ -3175,18 +3177,21 @@ function App() {
       setRemotePath(listing.path);
       setSftpStatus("ready");
     } catch (error) {
+      const message = String(error);
+      const locked = message === "Workspace is locked. Enter your PIN to continue.";
+      if (locked) void refreshWorkspaceLock();
       if (!isCurrentRequest()) return;
       setSftpStatus("error");
-      setRemoteDirectoryError(String(error));
+      setRemoteDirectoryError(locked ? "Refresh to retry the directory listing." : message);
       // A terminal can work even when its server has no SFTP subsystem.
       // Keep ordinary directory errors visible after SFTP has worked, but
       // restore sessions when the initial file-browser setup is unavailable.
-      if (sftpAvailabilityRef.current.get(sessionId) !== true) {
+      if (!locked && sftpAvailabilityRef.current.get(sessionId) !== true) {
         sftpAvailabilityRef.current.set(sessionId, false);
         setSidebarMode("sessions");
       }
     }
-  }, [remoteSessionId]);
+  }, [remoteSessionId, refreshWorkspaceLock]);
 
   const navigateRemote = useCallback((path: string) => {
     void loadRemoteDirectory(path);
@@ -4137,6 +4142,15 @@ function App() {
     </div>;
   }, [colorTheme, detachedIds, savedSessions, saveSelectionShortcut, branchSession, handleTerminalPaste, handleNativeTerminalId, handleSearchResults, handleTerminalDisposed, handleTerminalInput, handleTerminalReady, handleTerminalStatus, handleTerminalTitle, reconnectBusy, reconnectSelectedTerminal, settings.appearance.fontSize, settings.appearance.terminalFont, settings.general.confirmMultilinePaste, settings.general.rightClickToPaste, settings.terminal]);
 
+  const firewallTerminalId = IS_TAURI && activeView === "terminal" && remoteProtocol === "ssh" && terminalStatus === "connected" ? remoteSessionId : null;
+  async function openFirewallWindow() {
+    if (!firewallTerminalId || isWorkspaceLocked()) return;
+    try {
+      await invoke("firewall_window_open", { terminalId: firewallTerminalId, theme: themeMode(colorTheme) });
+    } catch (error) {
+      setSessionNotice(String(error));
+    }
+  }
   const pendingNotice = pendingSavedSession && !terminalTabs.some(terminal => terminal.connecting)
     ? `Connecting to ${pendingSavedSession.name}…` : null;
   const errorNotice = !quickConnectOpen && activeView !== "files" ? connectionError : null;
@@ -4177,6 +4191,7 @@ function App() {
           <button onClick={() => setActiveView("files")}>Remote files</button>
           <button onClick={() => setFileTransferOpen(true)}>FTP / TFTP…</button>
           {!IS_ANDROID && <button onClick={() => setPptpManagerOpen(true)}>PPTP / L2TP manager…</button>}
+          {!IS_ANDROID && <button disabled={!firewallTerminalId} onClick={() => void openFirewallWindow()}>Firewall manager…</button>}
           <button onClick={() => setDiagnosticsOpen(true)}>Network diagnostics</button>
           <button onClick={() => setActiveView("tunnels")}>SSH tunnels</button>
           <button onClick={() => setActiveView("transfers")}>Transfers</button>
@@ -4206,6 +4221,7 @@ function App() {
           <button className="activity-network" title="Network diagnostics" aria-label="Network diagnostics" aria-pressed={diagnosticsOpen} onClick={() => setDiagnosticsOpen(true)}><Activity size={16} strokeWidth={1.5} /></button>
           <button className="activity-notes" title="Notes" aria-label="Notes" aria-pressed={notesOpen} aria-expanded={notesOpen} aria-controls="session-sidebar" onClick={() => selectSidebarPanel("notes")}><FileText size={16} strokeWidth={1.5} /></button>
           {remoteSessionId && remoteProtocol === "ssh" && terminalStatus === "connected" && sftpAvailabilityRef.current.get(remoteSessionId) === true && <button className="activity-files" title="Remote files" aria-label="Remote files" aria-pressed={sidebarOpen && sidebarMode === "files"} aria-expanded={sidebarOpen && sidebarMode === "files"} aria-controls="session-sidebar" onClick={() => selectSidebarPanel("files")}><FolderInput size={16} strokeWidth={1.5} /></button>}
+          {!IS_ANDROID && firewallTerminalId && <button className="activity-firewall" title="Open Firewall window" aria-label="Open Firewall window" onClick={() => void openFirewallWindow()}><Shield size={16} strokeWidth={1.5} /></button>}
           <button className="activity-collapse" title={sidebarOpen ? "Collapse sidebar" : "Expand sidebar"} aria-label={sidebarOpen ? "Collapse sidebar" : "Expand sidebar"} aria-expanded={sidebarOpen} aria-controls="session-sidebar" onClick={() => setSidebarOpen((open) => !open)}>{sidebarOpen ? <ChevronLeft size={16} strokeWidth={1.5} /> : <ChevronRight size={16} strokeWidth={1.5} />}</button>
           <button className="activity-settings" title="Settings" aria-label="Settings" aria-pressed={settingsOpen} onClick={openSettings}><Settings2 size={16} strokeWidth={1.5} /></button>
         </nav>

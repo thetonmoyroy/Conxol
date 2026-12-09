@@ -1,5 +1,5 @@
 import { workspacePinInputProps } from "./workspace-pin-input";
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -11,6 +11,7 @@ export function WorkspaceSecurity({ children }: { children: ReactNode }) {
   const [status, setStatus] = useState<WorkspaceLockStatus | null>(null);
   const [opened, setOpened] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const dialogRef = useRef<HTMLDialogElement>(null);
   useEffect(() => {
     // Reveal the committed workspace or PIN/retry screen after it can paint.
     if (!status && !error) return;
@@ -41,10 +42,18 @@ export function WorkspaceSecurity({ children }: { children: ReactNode }) {
     void refresh();
     let stop: (() => void) | undefined;
     if (native) void listen("workspace://locked", () => { if (active) void refresh(); }).then(unlisten => { if (active) { stop = unlisten; void refresh(); } else unlisten(); }).catch(() => {});
-    const timer = window.setInterval(() => { if (native) void refresh(); }, 2000);
-    return () => { active = false; stop?.(); window.clearInterval(timer); };
+    const sync = () => { if (native) void refresh(); };
+    window.addEventListener("focus", sync);
+    const timer = window.setInterval(sync, 2000);
+    return () => { active = false; stop?.(); window.clearInterval(timer); window.removeEventListener("focus", sync); };
   }, [refresh]);
   const isLocked = status?.locked ?? true;
+  useLayoutEffect(() => {
+    if (!isLocked) return;
+    const dialog = dialogRef.current;
+    dialog?.showModal();
+    return () => dialog?.close();
+  }, [isLocked]);
   useEffect(() => {
     if (!isLocked) return;
     window.dispatchEvent(new Event("conxol:workspace-locked"));
@@ -66,13 +75,13 @@ export function WorkspaceSecurity({ children }: { children: ReactNode }) {
     <div className={`workspace-security-content${isLocked ? " is-locked" : ""}`} inert={isLocked} aria-hidden={isLocked}>
       {opened ? children : <div className="lock-cold-workspace"><div className="lock-cold-menu">Terminal Sessions View Tools Settings Help</div><div className="lock-cold-layout"><aside><span>User sessions</span><div>⌕ Find a session</div></aside><main><div className="lock-cold-tabs">⌂ ＋</div><div className="lock-cold-home"><strong>Conxol</strong><span>Your network, in command</span></div></main></div></div>}
     </div>
-    {isLocked && <div className="workspace-lock-surface"><div className="workspace-lock-card" role="dialog" aria-modal="true" aria-labelledby="workspace-lock-heading">
+    {isLocked && <dialog ref={dialogRef} className="workspace-lock-card" aria-labelledby="workspace-lock-heading" onCancel={event => event.preventDefault()}>
       <header className="workspace-lock-header">
         <div className="workspace-lock-mark" aria-hidden="true"><LockKeyhole size={18} /></div>
         <h1 id="workspace-lock-heading">Workspace locked</h1>
       </header>
       {status ? <UnlockWorkspace retry={status.retryAfterSeconds} onUnlocked={refresh} /> : <><p role="status">{error ?? "Checking workspace security…"}</p>{error ? <button type="button" className="primary-button" onClick={() => void refresh()}>Retry</button> : <LoaderCircle size={18} className="spin" />}</>}
-    </div></div>}
+    </dialog>}
   </WorkspaceLockContext.Provider>;
 }
 

@@ -848,6 +848,7 @@ async fn finite_session_operations_settle_before_transport_cleanup() {
             "list",
             "open",
             "monitor",
+            "firewall",
         ] {
             let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
             let address = listener.local_addr().unwrap();
@@ -976,6 +977,18 @@ async fn finite_session_operations_settle_before_transport_cleanup() {
                 "monitor" => {
                     let (reply, response) = oneshot::channel();
                     (SshCommand::CollectMonitor { reply }, rejected(response))
+                }
+                "firewall" => {
+                    let (reply, response) = oneshot::channel();
+                    let expected = connection.clone();
+                    let worker = SshCommand::Firewall(Box::new(move |transport| {
+                        Box::pin(async move {
+                            assert!(Arc::ptr_eq(&expected, &transport));
+                            let result = transport.remote_firewall_report(false, None).await;
+                            let _ = reply.send(result.map_err(|error| error.to_string()));
+                        })
+                    }));
+                    (worker, rejected(response))
                 }
                 _ => unreachable!(),
             };
