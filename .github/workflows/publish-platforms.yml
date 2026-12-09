@@ -49,7 +49,9 @@ jobs:
           [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
           test "$(gh api "repos/$GH_REPO/actions/runs/$SOURCE_RUN" --jq '.path')" = '.github/workflows/platform-packages.yml'
           test "$(gh api "repos/$GH_REPO/actions/runs/$SOURCE_RUN" --jq '.conclusion')" = success
-          gh release view "$RELEASE_TAG" --json tagName
+          release_id=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" --jq ".[] | select(.tag_name == \"$RELEASE_TAG\") | .id")
+          [[ "$release_id" =~ ^[0-9]+$ ]]
+          echo "RELEASE_ID=$release_id" >> "$GITHUB_ENV"
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
@@ -91,17 +93,23 @@ jobs:
         env:
           REPLACE_ASSETS: ${{ inputs.replace_assets }}
         run: |
-          if [[ "$REPLACE_ASSETS" == true ]]; then
-            gh release upload "$RELEASE_TAG" ./* --clobber
-          else
-            gh release upload "$RELEASE_TAG" ./*
-          fi
+          for file in *; do
+            existing=$(gh api --paginate "repos/$GH_REPO/releases/$RELEASE_ID/assets" --jq ".[] | select(.name == \"$file\") | .id")
+            if [[ -n "$existing" ]]; then
+              if [[ "$REPLACE_ASSETS" != true ]]; then
+                echo "Release asset already exists: $file" >&2
+                exit 1
+              fi
+              gh api --method DELETE "repos/$GH_REPO/releases/assets/$existing"
+            fi
+            gh api --hostname github.com --method POST \
+              -H 'Content-Type: application/octet-stream' --input "$file" \
+              "https://uploads.github.com/repos/$GH_REPO/releases/$RELEASE_ID/assets?name=$file" --jq '.name'
+          done
       - name: Verify uploaded asset hashes
         working-directory: release-assets
         run: |
-          # The tag endpoint returns 404 for drafts. Listing releases with this
-          # write-scoped token includes both draft and published releases.
-          gh api --paginate "repos/$GH_REPO/releases?per_page=100" --jq ".[] | select(.tag_name == \"$RELEASE_TAG\")" > release.json
+          gh api "repos/$GH_REPO/releases/$RELEASE_ID" > release.json
           python3 - <<'PY'
           import hashlib, json
           from pathlib import Path
