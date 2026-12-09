@@ -1,4 +1,8 @@
 //! Encrypted, bounded workspace snapshots. Tests use only temporary files and a fake vault.
+
+use conxol_store::workspace::ACTIVE_WORKSPACE_FILE;
+#[cfg(test)]
+use conxol_store::workspace::resolve_workspace;
 use crate::{NativeVault, PortableVaultState, WorkspaceLock};
 use conxol_store::{AuditStore, MacroStore, SessionStore, SettingsStore, SnippetStore};
 use conxol_vault::{
@@ -182,28 +186,6 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
         .persist(path)
         .map_err(|_| error("Could not save the backup file. Choose a writable destination."))?;
     Ok(())
-}
-/// Resolve only a fixed, validated child directory. A corrupt pointer fails closed.
-pub fn resolve_workspace(base: &Path) -> Result<PathBuf, String> {
-    let path = base.join("active-workspace.json");
-    match fs::symlink_metadata(&path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(base.to_path_buf()),
-        Err(_) => return Err(error("Could not read workspace selection.")),
-        Ok(_) => {}
-    }
-    let id: String = serde_json::from_slice(&read_bounded(&path, 1024)?)
-        .map_err(|_| error("Workspace selection is invalid."))?;
-    let uuid = id
-        .strip_prefix("restored-")
-        .and_then(|id| uuid::Uuid::parse_str(id).ok())
-        .ok_or("Workspace selection is invalid.")?;
-    let child = base.join(format!("restored-{uuid}"));
-    let meta =
-        fs::symlink_metadata(&child).map_err(|_| error("The restored workspace is missing."))?;
-    if !meta.is_dir() || meta.file_type().is_symlink() {
-        return Err(error("Restored workspace path is unsafe."));
-    }
-    Ok(child)
 }
 fn validate_preferences(preferences: &BTreeMap<String, String>) -> Result<(), String> {
     if preferences.len() > PREFS.len()
@@ -638,7 +620,7 @@ fn apply_archive(
         fs::rename(stage.path(), &final_path)
             .map_err(|_| error("Could not finish restored workspace."))?;
         atomic_write(
-            &base.join("active-workspace.json"),
+            &base.join(ACTIVE_WORKSPACE_FILE),
             &serde_json::to_vec(&workspace_id)
                 .map_err(|_| error("Could not activate restored workspace."))?,
         )?;

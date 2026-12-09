@@ -4,6 +4,8 @@
 //! material. The desktop frontend can ask native code to use a reference, but
 //! it does not receive the secret as part of the normal session snapshot.
 
+pub mod workspace_lock;
+
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::{self, OpenOptions};

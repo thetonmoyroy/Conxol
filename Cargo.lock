@@ -786,7 +786,6 @@ name = "conxol"
 version = "0.1.71"
 dependencies = [
  "anyhow",
- "argon2",
  "conxol-core",
  "conxol-network",
  "conxol-pptp",
@@ -805,7 +804,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.0",
- "subtle",
  "tauri",
  "tauri-build",
  "tauri-plugin-clipboard-manager",
@@ -966,6 +964,7 @@ dependencies = [
  "libc",
  "serde",
  "serde_json",
+ "subtle",
  "tempfile",
  "thiserror 2.0.20",
  "uuid",

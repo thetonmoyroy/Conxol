@@ -28,7 +28,7 @@ mod serial;
 mod ssh;
 mod firewall;
 mod external_editor;
-mod ssh_trust;
+use conxol_store::ssh_trust;
 mod telnet;
 mod terminal;
 mod terminal_windows;
@@ -39,6 +39,10 @@ use conxol_core::{
 };
 use conxol_network::{TcpCheckOptions, check_tcp_report, resolve_host};
 use conxol_ssh::{SshFingerprintOptions, inspect_host_key};
+use conxol_ssh::profile::expand_user_path;
+use conxol_store::workspace::{
+    compatible_app_data_dir, open_stores, portable_data_dir_for, resolve_workspace,
+};
 use conxol_store::{
     AuditStore, MacroStore, OpenSshImportReport, SessionImportReport, SessionStore, SettingsStore,
     SnippetStore,
@@ -51,7 +55,7 @@ use ssh::{
     SshAuthRequest, SshConnectRequest, SshDynamicForwardRequest, SshLocalForwardRequest,
     SshManager, SshRemoteForwardRequest, SshTransferRequest,
 };
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::State;
@@ -1425,18 +1429,6 @@ fn network_scan_cancel(
         .map_err(|error| error.to_string())
 }
 
-fn expand_user_path(path: &str) -> PathBuf {
-    if path == "~" {
-        return std::env::home_dir().unwrap_or_else(|| PathBuf::from(path));
-    }
-    if let Some(relative) = path.strip_prefix("~/")
-        && let Some(home) = std::env::home_dir()
-    {
-        return home.join(relative);
-    }
-    PathBuf::from(path)
-}
-
 #[tauri::command]
 fn ssh_trust_lookup(
     store: State<'_, Mutex<ssh_trust::SshTrustStore>>,
@@ -2065,34 +2057,9 @@ fn terminal_close(manager: State<'_, TerminalManager>, terminal_id: String) -> R
 }
 
 // Retain established user data on upgrade instead of silently creating an empty profile.
-fn compatible_app_data_dir(current: PathBuf) -> PathBuf {
-    // WebView may create the new identifier directory for cache before app data exists.
-    if !current.join("sessions.json").exists()
-        && let Some(parent) = current.parent()
-    {
-        for identifier in ["com.othmane.termix", "com.othmane.mobarust"] {
-            let legacy = parent.join(identifier);
-            if legacy.is_dir() {
-                return legacy;
-            }
-        }
-    }
-    current
-}
-
 fn detect_portable_data_dir() -> Option<PathBuf> {
     let executable = std::env::current_exe().ok()?;
     portable_data_dir_for(&executable)
-}
-
-fn portable_data_dir_for(executable: &Path) -> Option<PathBuf> {
-    let parent = executable.parent()?;
-    let marker = parent.join("portable.flag");
-    let metadata = std::fs::symlink_metadata(marker).ok()?;
-    metadata
-        .file_type()
-        .is_file()
-        .then(|| parent.join("portable-data"))
 }
 
 fn cli_message(argument: Option<&str>) -> Option<String> {
@@ -2205,7 +2172,7 @@ pub fn run() {
                 ),
             };
             let base_dir = data_dir;
-            let data_dir = backup::resolve_workspace(&base_dir)?;
+            let data_dir = resolve_workspace(&base_dir)?;
             app.manage(external_editor::ExternalEditors::open(data_dir.join("external-editor.json"))?);
             app.manage(backup::BackupState::new(base_dir, data_dir.clone()));
             app.manage(Mutex::new(ssh_trust::SshTrustStore::new(
@@ -2224,17 +2191,7 @@ pub fn run() {
                 path: data_dir.join("vault.bin"),
                 vault: portable_vault,
             });
-            let fresh_workspace = !["sessions.json", "settings.json", "workspace-lock.json"]
-                .iter().any(|name| data_dir.join(name).exists());
-            let store = SessionStore::open(data_dir.join("sessions.json"))
-                .map_err(|error| error.to_string())?;
-            let mut settings = SettingsStore::open(data_dir.join("settings.json"))
-                .map_err(|error| error.to_string())?;
-            if fresh_workspace {
-                let mut initial = settings.get().clone();
-                initial.general.setup_complete = false;
-                settings.save(initial).map_err(|error| error.to_string())?;
-            }
+            let (store, settings) = open_stores(&data_dir).map_err(|error| error.to_string())?;
             let snippets = SnippetStore::open(data_dir.join("snippets.json"))
                 .map_err(|error| error.to_string())?;
             app.manage(Mutex::new(notes::NoteStore::open(
@@ -2290,7 +2247,9 @@ pub fn run() {
                 .message
                 .webview_ref()
                 .try_state::<WorkspaceLock>()
-                .is_some_and(|state| state.allows(invoke.message.command()));
+                .is_some_and(|state| {
+                    workspace_lock::allows_command(state.is_locked(), invoke.message.command())
+                });
             let backup_allowed = invoke
                 .message
                 .webview_ref()
@@ -2519,11 +2478,9 @@ pub fn run() {
 mod tests {
     use super::{
         MAX_NATIVE_PICKER_PATHS, cli_message, diagnostic_export, native_picker_file_name,
-        native_picker_paths, portable_data_dir_for,
+        native_picker_paths,
     };
-    use std::fs;
     use std::path::PathBuf;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
     fn native_picker_paths_are_bounded_without_opening_the_selected_paths() {
@@ -2625,23 +2582,6 @@ mod tests {
     }
 
     #[test]
-    fn rename_preserves_existing_data_but_prefers_an_existing_conxol_directory() {
-        let root = tempfile::tempdir().expect("temporary app data");
-        let current = root.path().join("com.othmane.conxol");
-        let legacy = root.path().join("com.othmane.mobarust");
-        assert_eq!(super::compatible_app_data_dir(current.clone()), current);
-        std::fs::create_dir(&legacy).unwrap();
-        assert_eq!(super::compatible_app_data_dir(current.clone()), legacy);
-        std::fs::create_dir(&current).unwrap();
-        assert_eq!(super::compatible_app_data_dir(current.clone()), legacy);
-        let termix = root.path().join("com.othmane.termix");
-        std::fs::create_dir(&termix).unwrap();
-        assert_eq!(super::compatible_app_data_dir(current.clone()), termix);
-        std::fs::write(current.join("sessions.json"), "{}").unwrap();
-        assert_eq!(super::compatible_app_data_dir(current.clone()), current);
-    }
-
-    #[test]
     fn cli_version_exits_before_initializing_the_desktop_runtime() {
         assert_eq!(
             cli_message(Some("--version")).as_deref(),
@@ -2660,32 +2600,6 @@ mod tests {
         );
         assert_eq!(native_picker_file_name("\n\0"), "download.bin");
         assert!(native_picker_file_name(&"x".repeat(256)).len() <= 128);
-    }
-
-    #[test]
-    fn portable_mode_requires_a_regular_marker_beside_the_executable() {
-        let root = std::env::temp_dir().join(format!(
-            "conxol-portable-marker-test-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .expect("system clock")
-                .as_nanos()
-        ));
-        fs::create_dir_all(&root).expect("create test directory");
-        let executable = root.join("conxol");
-
-        assert_eq!(portable_data_dir_for(&executable), None);
-        fs::create_dir(root.join("portable.flag")).expect("create marker directory");
-        assert_eq!(portable_data_dir_for(&executable), None);
-        fs::remove_dir(root.join("portable.flag")).expect("remove marker directory");
-        fs::write(root.join("portable.flag"), b"").expect("write marker");
-        assert_eq!(
-            portable_data_dir_for(&executable),
-            Some(root.join("portable-data"))
-        );
-
-        fs::remove_dir_all(root).expect("remove test directory");
     }
 
     #[test]

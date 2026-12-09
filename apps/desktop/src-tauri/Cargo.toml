@@ -16,9 +16,7 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2.4", features = [] }
 
 [dependencies]
-argon2 = "0.6.0"
 getrandom = "0.4.3"
-subtle = "2.6"
 tempfile = "3.23.0"
 anyhow.workspace = true
 conxol-core = { path = "../../../crates/conxol-core" }

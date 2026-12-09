@@ -1,10 +1,16 @@
-use conxol_ssh::diagnostics::{self as ssh_diagnostics, Operation as DiagnosticOperation, Stage as DiagnosticStage};
-use conxol_core::{
-    MAX_SERVER_ALIVE_INTERVAL_SECONDS, MAX_SSH_JUMP_HOSTS, TerminalInputError, TransferEvent,
-    TransferLifecycle, TransferState, Utf8OutputDecoder, validate_terminal_input,
+use conxol_core::terminal::{
+    SSH_OUTPUT_BATCH_BYTES as OUTPUT_BUFFER_BYTES, SSH_OUTPUT_FLUSH_INTERVAL as OUTPUT_FLUSH_INTERVAL,
 };
+use conxol_core::{
+    MAX_SSH_JUMP_HOSTS, TerminalInputError, TransferEvent, TransferLifecycle, TransferState,
+    Utf8OutputDecoder, validate_terminal_input,
+};
+use conxol_ssh::diagnostics::{
+    self as ssh_diagnostics, Operation as DiagnosticOperation, Stage as DiagnosticStage,
+};
+use conxol_ssh::profile::{connect_timeout, expand_user_path, host_key_policy, server_alive_interval};
 use conxol_ssh::{
-    HostKeyPolicy, KeyboardInteractiveChallenge, MAX_KEYBOARD_INTERACTIVE_RESPONSE_BYTES,
+    KeyboardInteractiveChallenge, MAX_KEYBOARD_INTERACTIVE_RESPONSE_BYTES,
     Secret as SshSecret, Socks5ReplyCode, SshConnectOptions, SshConnection, SshCredentials,
     SshError, SshOutput, X11ForwardingOptions, negotiate_socks5, send_socks5_reply,
     validate_forward_host,
@@ -41,8 +47,6 @@ const SESSION_OPERATION_BUSY: &str =
     "SSH session is busy; wait for an operation to finish, then retry explicitly";
 const QUEUED_COMMAND_CANCELLED: &str =
     "SSH session changed or closed before this queued action ran; retry explicitly";
-const OUTPUT_BUFFER_BYTES: usize = 32 * 1024;
-const OUTPUT_FLUSH_INTERVAL: Duration = Duration::from_millis(8);
 const PENDING_OUTPUT_CHUNKS: usize = 32;
 const TRANSFER_PROGRESS_MIN_INTERVAL: Duration = Duration::from_millis(100);
 const TRANSFER_PROGRESS_MIN_BYTES: u64 = 8 * 1024 * 1024;
@@ -115,11 +119,7 @@ pub(crate) fn validate_ssh_connection_policy(
             "reconnect attempts must be between 0 and 10".into(),
         ));
     }
-    if !(100..=60_000).contains(&request.connect_timeout_ms) {
-        return Err(SshManagerError::InvalidRequest(
-            "connect timeout must be between 100 and 60000 ms".into(),
-        ));
-    }
+    connect_timeout(request.connect_timeout_ms).map_err(SshManagerError::InvalidRequest)?;
     Ok(())
 }
 
@@ -2040,7 +2040,8 @@ async fn connect_transport(
         request.startup_command_delay_ms,
     )
     .map_err(|error| SshManagerError::InvalidRequest(error.to_string()))?;
-    let keepalive_interval = server_alive_interval_duration(request.server_alive_interval)?;
+    let keepalive_interval =
+        server_alive_interval(request.server_alive_interval).map_err(SshManagerError::InvalidRequest)?;
     let x11 = request
         .x11
         .as_ref()
@@ -2075,12 +2076,16 @@ async fn connect_transport(
         &request.auth,
         prompt_context(&request.host, request.port, &request.username),
     )?;
-    let host_key_policy = host_key_policy(request)?;
+    let target_host_key_policy = host_key_policy(
+        request.known_hosts_path.as_deref(),
+        request.pinned_fingerprint.as_deref(),
+    )
+    .map_err(SshManagerError::InvalidRequest)?;
     let options = SshConnectOptions {
         legacy_rsa: request.legacy_rsa,
         host: request.host.clone(),
         port: request.port,
-        host_key_policy,
+        host_key_policy: target_host_key_policy,
         timeout: Duration::from_millis(request.connect_timeout_ms),
         keepalive_interval,
         credentials,
@@ -2097,17 +2102,19 @@ async fn connect_transport(
             &jump.auth,
             prompt_context(&jump.host, jump.port, &jump.username),
         )?;
-        let host_key_policy = host_key_policy_for(
-            jump.known_hosts_path.clone(),
-            jump.pinned_fingerprint.clone(),
-        )?;
+        let host_key_policy = host_key_policy(
+            jump.known_hosts_path.as_deref(),
+            jump.pinned_fingerprint.as_deref(),
+        )
+        .map_err(SshManagerError::InvalidRequest)?;
         jump_options.push(SshConnectOptions {
             legacy_rsa: jump.legacy_rsa,
             host: jump.host.clone(),
             port: jump.port,
             host_key_policy,
             timeout: Duration::from_millis(request.connect_timeout_ms),
-            keepalive_interval: server_alive_interval_duration(jump.server_alive_interval)?,
+            keepalive_interval: server_alive_interval(jump.server_alive_interval)
+                .map_err(SshManagerError::InvalidRequest)?,
             credentials,
             x11: None,
             environment: Vec::new(),
@@ -2172,20 +2179,6 @@ async fn connect_transport(
     Ok(connection)
 }
 
-fn server_alive_interval_duration(
-    seconds: Option<u64>,
-) -> Result<Option<Duration>, SshManagerError> {
-    match seconds {
-        None | Some(0) => Ok(None),
-        Some(seconds) if seconds <= MAX_SERVER_ALIVE_INTERVAL_SECONDS => {
-            Ok(Some(Duration::from_secs(seconds)))
-        }
-        Some(_) => Err(SshManagerError::InvalidRequest(format!(
-            "ServerAliveInterval must be between 1 and {MAX_SERVER_ALIVE_INTERVAL_SECONDS} seconds"
-        ))),
-    }
-}
-
 fn credentials_from_auth(
     vault: &dyn CredentialLookup,
     auth: &SshAuthRequest,
@@ -2238,44 +2231,6 @@ fn credentials_from_auth(
             ))
         }
     }
-}
-
-fn host_key_policy(request: &SshConnectRequest) -> Result<HostKeyPolicy, SshManagerError> {
-    host_key_policy_for(
-        request.known_hosts_path.clone(),
-        request.pinned_fingerprint.clone(),
-    )
-}
-
-fn host_key_policy_for(
-    known_hosts_path: Option<String>,
-    pinned_fingerprint: Option<String>,
-) -> Result<HostKeyPolicy, SshManagerError> {
-    match (known_hosts_path, pinned_fingerprint) {
-        (Some(_), Some(_)) => Err(SshManagerError::InvalidRequest(
-            "choose known_hosts or a pinned fingerprint, not both".into(),
-        )),
-        (Some(path), None) => Ok(HostKeyPolicy::KnownHosts(expand_user_path(&path))),
-        (None, Some(fingerprint)) if fingerprint.trim().is_empty() => Err(
-            SshManagerError::InvalidRequest("pinned fingerprint cannot be empty".into()),
-        ),
-        (None, Some(fingerprint)) => Ok(HostKeyPolicy::PinnedFingerprint(fingerprint.clone())),
-        // Do not infer ~/.ssh/known_hosts. A user may opt into an explicit
-        // path above, or deliberately pin the observed fingerprint.
-        (None, None) => Ok(HostKeyPolicy::RejectUnknown),
-    }
-}
-
-fn expand_user_path(path: &str) -> PathBuf {
-    if path == "~" {
-        return std::env::home_dir().unwrap_or_else(|| PathBuf::from(path));
-    }
-    if let Some(relative) = path.strip_prefix("~/")
-        && let Some(home) = std::env::home_dir()
-    {
-        return home.join(relative);
-    }
-    PathBuf::from(path)
 }
 
 enum ReconnectOutcome<T> {
@@ -4826,11 +4781,11 @@ fn validate_tunnel_host(value: &str, field: &str) -> Result<(), SshManagerError>
 #[cfg(test)]
 mod tests {
     use super::{
-        MAX_SERVER_ALIVE_INTERVAL_SECONDS, MAX_SSH_JUMP_HOSTS, ReconnectOutcome, SshConnectRequest,
-        SshManager, SshManagerError, SshTransferRequest, TRANSFER_PROGRESS_MIN_INTERVAL,
+        MAX_SSH_JUMP_HOSTS, ReconnectOutcome, SshConnectRequest, SshManager, SshManagerError,
+        SshTransferRequest, TRANSFER_PROGRESS_MIN_INTERVAL,
         TransferProtocol, add_transfer_size, collect_local_files, commit_local_file,
         local_part_path, next_shell_reconnect_count, reconnect_with_backoff, remote_child_path,
-        remove_partial_download, remove_partial_download_path, server_alive_interval_duration,
+        remove_partial_download, remove_partial_download_path,
         should_emit_transfer_progress, transfer_metrics, validate_local_file_path,
         validate_remote_directory_path, validate_remote_file_path, validate_remote_mutation_path,
         validate_ssh_connection_policy, validate_transfer_component, validate_tunnel_host,
@@ -4992,19 +4947,6 @@ mod tests {
         ] {
             assert_eq!(validate_remote_mutation_path(path).unwrap(), expected);
         }
-    }
-
-    #[test]
-    fn server_alive_interval_maps_to_a_bounded_native_duration() {
-        assert_eq!(server_alive_interval_duration(None).unwrap(), None);
-        assert_eq!(server_alive_interval_duration(Some(0)).unwrap(), None);
-        assert_eq!(
-            server_alive_interval_duration(Some(30)).unwrap(),
-            Some(Duration::from_secs(30))
-        );
-        assert!(
-            server_alive_interval_duration(Some(MAX_SERVER_ALIVE_INTERVAL_SECONDS + 1)).is_err()
-        );
     }
 
     #[tokio::test]

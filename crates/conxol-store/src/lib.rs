@@ -4,6 +4,9 @@
 //! Credential references are safe identifiers; credential material belongs to
 //! `conxol-vault` and never enters this file.
 
+pub mod ssh_trust;
+pub mod workspace;
+
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::fs::{self, OpenOptions};

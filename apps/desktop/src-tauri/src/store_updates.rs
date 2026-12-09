@@ -144,9 +144,9 @@ mod windows_store {
         }
         let operation = on_ui(window, move |owner| {
             use tauri::Manager;
-            if !owner
+            if owner
                 .state::<crate::workspace_lock::WorkspaceLock>()
-                .allows("store_update")
+                .is_locked()
             {
                 return Err("Workspace is locked. Unlock before updating.".into());
             }

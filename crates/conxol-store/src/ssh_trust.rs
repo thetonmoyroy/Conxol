@@ -40,7 +40,7 @@ impl SshTrustStore {
             Err(e) => Err(format!("Cannot read SSH trust store: {e}")),
         }
     }
-    pub(crate) fn validate_backup(&self) -> Result<(), String> {
+    pub fn validate_backup(&self) -> Result<(), String> {
         let trust = self.read()?;
         if trust.hosts.len() > 4096
             || trust.hosts.iter().any(|(endpoint, fingerprint)| {

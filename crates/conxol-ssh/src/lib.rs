@@ -2,6 +2,7 @@
 //! out of serde models and out of the frontend-facing data types.
 
 pub mod diagnostics;
+pub mod profile;
 
 use std::collections::VecDeque;
 use std::fmt;

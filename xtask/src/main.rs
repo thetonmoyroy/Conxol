@@ -1110,7 +1110,7 @@ fn benchmark() -> Result<(), String> {
 }
 
 const APP_BENCHMARK_SAMPLES: usize = 5;
-const APP_BENCHMARK_TIMEOUT: Duration = Duration::from_secs(5);
+const APP_VERSION_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Measure the lightweight version path of an already-built Conxol binary.
 /// The path is explicit and repository-bounded; the app exits before Tauri
@@ -1196,18 +1196,18 @@ fn run_app_version_probe(executable: &Path, root: &Path) -> Result<(Duration, St
     let started = Instant::now();
     let mut child = command
         .spawn()
-        .map_err(|error| format!("could not start benchmark app: {error}"))?;
+        .map_err(|error| format!("could not start app version probe: {error}"))?;
     let status = loop {
         match child
             .try_wait()
-            .map_err(|error| format!("could not poll benchmark app: {error}"))?
+            .map_err(|error| format!("could not poll app version probe: {error}"))?
         {
             Some(status) => break status,
-            None if started.elapsed() >= APP_BENCHMARK_TIMEOUT => {
+            None if started.elapsed() >= APP_VERSION_TIMEOUT => {
                 let _ = child.kill();
                 let _ = child.wait();
                 let _ = fs::remove_dir_all(&isolated_home);
-                return Err("benchmark app --version exceeded the 5 second timeout".to_owned());
+                return Err("app --version exceeded the 5 second timeout".to_owned());
             }
             None => std::thread::sleep(Duration::from_millis(5)),
         }
@@ -1216,23 +1216,23 @@ fn run_app_version_probe(executable: &Path, root: &Path) -> Result<(Duration, St
     let mut stderr = Vec::new();
     if let Some(mut pipe) = child.stdout.take() {
         pipe.read_to_end(&mut stdout)
-            .map_err(|error| format!("could not read benchmark app output: {error}"))?;
+            .map_err(|error| format!("could not read app version output: {error}"))?;
     }
     if let Some(mut pipe) = child.stderr.take() {
         pipe.read_to_end(&mut stderr)
-            .map_err(|error| format!("could not read benchmark app diagnostics: {error}"))?;
+            .map_err(|error| format!("could not read app version diagnostics: {error}"))?;
     }
     let cleanup = fs::remove_dir_all(&isolated_home)
-        .map_err(|error| format!("could not remove benchmark test home: {error}"));
+        .map_err(|error| format!("could not remove app version probe home: {error}"));
     cleanup?;
     if !status.success() {
-        return Err(format!("benchmark app exited with {status}"));
+        return Err(format!("app --version exited with {status}"));
     }
     if !stderr.is_empty() {
-        return Err("benchmark app wrote unexpected diagnostics on --version".to_owned());
+        return Err("app wrote unexpected diagnostics on --version".to_owned());
     }
     let output = String::from_utf8(stdout)
-        .map_err(|_| "benchmark app version output was not valid UTF-8".to_owned())?;
+        .map_err(|_| "app version output was not valid UTF-8".to_owned())?;
     Ok((started.elapsed(), output))
 }
 
@@ -1409,7 +1409,14 @@ fn apply_isolated_home(command: &mut Command, isolated_home: &Path) {
     command.env("SHELL", "/bin/sh");
     #[cfg(windows)]
     {
-        command.env("ComSpec", "cmd.exe");
+        let command_prompt = std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .filter(|root| root.is_absolute())
+            .map_or_else(
+                || PathBuf::from("cmd.exe"),
+                |root| root.join("System32").join("cmd.exe"),
+            );
+        command.env("ComSpec", command_prompt);
         command.env("USERPROFILE", isolated_home);
         command.env("APPDATA", isolated_home.join("data"));
         command.env("LOCALAPPDATA", isolated_home.join("cache"));

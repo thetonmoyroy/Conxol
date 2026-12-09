@@ -1,4 +1,10 @@
+use std::time::Duration;
+
 use thiserror::Error;
+
+/// Size and fixed cadence shared by desktop SSH shell output consumers.
+pub const SSH_OUTPUT_BATCH_BYTES: usize = 32 * 1024;
+pub const SSH_OUTPUT_FLUSH_INTERVAL: Duration = Duration::from_millis(8);
 
 /// Maximum bytes accepted by one native terminal-write request. Larger
 /// pastes must be split by the caller instead of occupying an unbounded
