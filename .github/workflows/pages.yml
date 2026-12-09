@@ -38,10 +38,14 @@ jobs:
         with:
           node-version: '22'
       - name: Sync public release details
+        id: sync
+        continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
         run: node tools/sync-public-release.mjs
       - name: Save synchronized front pages
+        if: steps.sync.outcome == 'success'
+        continue-on-error: true
         run: |
           git add README.md site/index.html site/docs.html
           if ! git diff --cached --quiet; then
@@ -50,6 +54,9 @@ jobs:
             git commit -m 'docs: sync front pages with published release'
             git push origin HEAD:main
           fi
+      - name: Report release sync failure
+        if: steps.sync.outcome == 'failure'
+        run: echo "::warning::Release sync failed. Deploying the existing download links."
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v4
         with:

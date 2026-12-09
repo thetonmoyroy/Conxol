@@ -2,20 +2,33 @@ import { readFileSync, writeFileSync } from 'node:fs';
 
 // Read only GitHub release metadata; never download or build packages.
 const repository = process.env.GITHUB_REPOSITORY || 'thetonmoyroy/Conxol';
-const response = await fetch(`https://api.github.com/repos/${repository}/releases/latest`, {
-  headers: { Accept: 'application/vnd.github+json', ...(process.env.GH_TOKEN ? { Authorization: `Bearer ${process.env.GH_TOKEN}` } : {}) },
-  signal: AbortSignal.timeout(30000),
-});
-if (!response.ok) throw new Error(`Release lookup failed: HTTP ${response.status}`);
-const release = await response.json();
-if (release.draft || release.prerelease || !/^v\d+\.\d+\.\d+$/.test(release.tag_name)) throw new Error('Expected a published stable release');
-const version = release.tag_name.slice(1);
 const suffixes = ['windows-x64.exe', 'macos-arm64.dmg', 'macos-x64.dmg', 'linux-x64.deb', 'linux-x64.AppImage', 'android-arm64.apk'];
-// Fail before modifying any file if publishing is still incomplete.
-for (const suffix of suffixes) {
-  const name = `Conxol-${version}-${suffix}`;
-  if (!release.assets.some(asset => asset.name === name && asset.state === 'uploaded')) throw new Error(`Release is missing ${name}; finish publishing assets before syncing`);
+
+async function getReleases(path) {
+  const response = await fetch(`https://api.github.com/repos/${repository}/releases${path}`, {
+    headers: { Accept: 'application/vnd.github+json', ...(process.env.GH_TOKEN ? { Authorization: `Bearer ${process.env.GH_TOKEN}` } : {}) },
+    signal: AbortSignal.timeout(30000),
+  });
+  if (!response.ok) throw new Error(`Release lookup failed: HTTP ${response.status}`);
+  return response.json();
 }
+
+function hasAllDownloads(release) {
+  if (release.draft || release.prerelease || !/^v\d+\.\d+\.\d+$/.test(release.tag_name)) return false;
+  const uploaded = new Set(release.assets.filter(asset => asset.state === 'uploaded').map(asset => asset.name));
+  return suffixes.every(suffix => uploaded.has(`Conxol-${release.tag_name.slice(1)}-${suffix}`));
+}
+
+const latest = await getReleases('/latest');
+let release = latest;
+if (!hasAllDownloads(latest)) {
+  const recent = await getReleases('?per_page=100');
+  release = recent.find(hasAllDownloads);
+  if (!release) throw new Error('No recent stable release has all required downloads');
+  console.log(`Using ${release.tag_name} because ${latest.tag_name} does not have all required downloads`);
+}
+
+const version = release.tag_name.slice(1);
 const files = ['README.md', 'site/index.html', 'site/docs.html'];
 let stale = false;
 for (const file of files) {
