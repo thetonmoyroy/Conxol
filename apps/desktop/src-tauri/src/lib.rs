@@ -418,6 +418,31 @@ async fn network_diagnostic_output_export(tool: String, content: String) -> Resu
     .map_err(|_| "could not open the diagnostic output Save dialog".to_owned())?
 }
 
+fn validate_terminal_url(url: &str) -> Result<tauri::Url, String> {
+    let invalid = || "Only HTTP and HTTPS terminal links without credentials can be opened.".to_owned();
+    if url.len() > 8192 || url.chars().any(char::is_control) {
+        return Err(invalid());
+    }
+    let url = tauri::Url::parse(url).map_err(|_| invalid())?;
+    if !matches!(url.scheme(), "http" | "https")
+        || url.host().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return Err(invalid());
+    }
+    Ok(url)
+}
+
+#[tauri::command]
+fn terminal_open_url(app: tauri::AppHandle, url: String) -> Result<(), String> {
+    use tauri_plugin_opener::OpenerExt;
+    let url = validate_terminal_url(&url)?;
+    app.opener()
+        .open_url(url.to_string(), None::<&str>)
+        .map_err(|_| "Could not open the link in the default browser.".to_owned())
+}
+
 // Export only the rendered terminal snapshot; the destination is chosen natively.
 #[tauri::command]
 async fn terminal_output_export(content: String, file_name: String) -> Result<bool, String> {
@@ -2106,7 +2131,9 @@ pub fn run() {
         event = "runtime_start",
         platform = std::env::consts::OS,
     );
-    let builder = tauri::Builder::default().plugin(tauri_plugin_clipboard_manager::init());
+    let builder = tauri::Builder::default()
+        .plugin(tauri_plugin_clipboard_manager::init())
+        .plugin(tauri_plugin_opener::Builder::new().open_js_links_on_click(false).build());
     #[cfg(target_os = "macos")]
     let builder = builder
         .menu(|app| {
@@ -2349,6 +2376,7 @@ pub fn run() {
                 diagnostic_history::network_diagnostic_history_save,
                 diagnostic_history::network_diagnostic_history_clear,
                 terminal_output_export,
+                terminal_open_url,
                 network_check_tcp,
                 ssh_inspect_host_key,
                 ssh_trust_lookup,
@@ -2481,6 +2509,22 @@ mod tests {
         native_picker_paths,
     };
     use std::path::PathBuf;
+
+    #[test]
+    fn terminal_url_requires_http_host_and_rejects_credentials() {
+        for allowed in ["http://localhost:8080/", "https://example.test/guide?a=1&b=2"] {
+            assert_eq!(super::validate_terminal_url(allowed).unwrap().as_str(), allowed);
+        }
+        for denied in [
+            "file:///tmp/sample",
+            "javascript:alert(1)",
+            "https://",
+            "https://user:password@example.test",
+            "https://example.test/\npath",
+        ] {
+            assert!(super::validate_terminal_url(denied).is_err());
+        }
+    }
 
     #[test]
     fn native_picker_paths_are_bounded_without_opening_the_selected_paths() {

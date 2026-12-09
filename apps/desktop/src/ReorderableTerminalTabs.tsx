@@ -5,12 +5,13 @@ import "./terminal-tabs.css";
 
 type Drop = { id: string; after: boolean };
 type Tab = { id: string; pinned?: boolean; tabColor?: string; sharedSshParentId?: string };
+type TerminalAction = { label: string; icon: ReactNode; run: () => void; disabled?: boolean };
 const tabColors = [
   ["Red", "#f87171"], ["Orange", "#fb923c"], ["Yellow", "#facc15"],
   ["Green", "#4ade80"], ["Blue", "#60a5fa"], ["Purple", "#c084fc"],
 ] as const;
 
-export function ReorderableTerminalTabs({ tabs, activeId, onRename, onColor, onTogglePin, onClose, onMove, onDetach, canDetach, detachedIds, onReturn, children }: {
+export function ReorderableTerminalTabs({ tabs, activeId, onRename, onColor, onTogglePin, onClose, onMove, onDetach, canDetach, detachedIds, onReturn, terminalActions, children }: {
   tabs: Tab[];
   activeId?: string;
   onRename: (id: string) => void;
@@ -22,6 +23,7 @@ export function ReorderableTerminalTabs({ tabs, activeId, onRename, onColor, onT
   canDetach: (id: string) => boolean;
   detachedIds: Set<string>;
   onReturn: (id: string) => void;
+  terminalActions: (id: string) => TerminalAction[];
   children: ReactNode;
 }) {
   const host = useRef<HTMLDivElement>(null);
@@ -75,10 +77,13 @@ export function ReorderableTerminalTabs({ tabs, activeId, onRename, onColor, onT
     }
     if (current.x < bounds.left + 32) element.scrollLeft -= 12;
     if (current.x > bounds.right - 32) element.scrollLeft += 12;
-    const tabs = Array.from(element.querySelectorAll<HTMLElement>("[data-terminal-tab-id]"));
-    const target = tabs.find(tab => { const rect = tab.getBoundingClientRect(); return current.x >= rect.left && current.x <= rect.right; });
-    const rect = target?.getBoundingClientRect();
-    const targetTab = tabs.find(tab => tab.id === target?.dataset.terminalTabId);
+    const tabElements = Array.from(element.querySelectorAll<HTMLElement>("[data-terminal-tab-id]"));
+    const targetElement = tabElements.find(tab => {
+      const rect = tab.getBoundingClientRect();
+      return current.x >= rect.left && current.x <= rect.right;
+    });
+    const rect = targetElement?.getBoundingClientRect();
+    const targetTab = tabs.find(tab => tab.id === targetElement?.dataset.terminalTabId);
     const sourceTab = tabs.find(tab => tab.id === current.id);
     const next = targetTab && rect && canMove(sourceTab, targetTab)
       ? { id: targetTab.id, after: current.x > rect.left + rect.width / 2 }
@@ -115,7 +120,7 @@ export function ReorderableTerminalTabs({ tabs, activeId, onRename, onColor, onT
       suppressClick.current = false;
       if (event.button !== 0 || !event.isPrimary || isWorkspaceLocked()) return;
       const target = event.target as HTMLElement;
-      if (!target.closest(".terminal-tab-select")) return;
+      if (target.closest(".terminal-tab-close")) return;
       const id = target.closest<HTMLElement>("[data-terminal-tab-id]")?.dataset.terminalTabId;
       if (id) drag.current = { id, pointer: event.pointerId, startX: event.clientX, startY: event.clientY, x: event.clientX, y: event.clientY, active: false, drop: null };
     }}
@@ -187,7 +192,11 @@ export function ReorderableTerminalTabs({ tabs, activeId, onRename, onColor, onT
           <span>{name}{menuTab.tabColor === color && " ✓"}</span><span className="terminal-tab-swatch" style={{ backgroundColor: color }} />
         </button>)}
       </> : <>
-        <button key="rename" autoFocus role="menuitem" onClick={() => runAction(() => onRename(menu.id))}>Rename tab</button>
+        {terminalActions(menu.id).map((action, index) => <button key={action.label} autoFocus={index === 0} className="terminal-tab-action-with-icon" role="menuitem" disabled={action.disabled} onClick={() => runAction(action.run)}>
+          {action.icon}<span>{action.label}</span>
+        </button>)}
+        <div role="separator" />
+        <button key="rename" role="menuitem" onClick={() => runAction(() => onRename(menu.id))}>Rename tab</button>
         <button role="menuitem" onClick={() => setMenu({ ...menu, colors: true })}>Set tab color <small>›</small></button>
         <button role="menuitem" onClick={() => runAction(() => onTogglePin(menu.id))}>{menuTab.pinned ? "Unpin tab" : "Pin tab"}</button>
         <div role="separator" />

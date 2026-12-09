@@ -491,8 +491,8 @@ button:not(:disabled) { cursor: pointer; }
 .shutdown-state p { color: var(--muted); }
 
 /* Desktop workspace geometry; all colors inherit the Conxol theme. */
-.app-shell { height: 100dvh; min-height: 680px; display: flex; flex-direction: column; }
-.desktop-menubar { display: flex; align-items: center; flex: 0 0 23px; height: 23px; gap: 1px; padding: 0 3px; border-bottom: 1px solid var(--line); background: var(--panel); z-index: 20; }
+.app-shell { --workspace-divider: color-mix(in srgb, var(--text) 32%, var(--panel)); height: 100dvh; min-height: 680px; display: flex; flex-direction: column; }
+.desktop-menubar { display: flex; align-items: center; flex: 0 0 23px; height: 23px; gap: 1px; padding: 0 3px; border-bottom: 1px solid var(--workspace-divider); background: var(--panel); z-index: 20; }
 .desktop-menubar > button, .desktop-menubar summary { display: flex; align-items: center; height: 22px; padding: 0 7px; border: 0; border-radius: 0; background: transparent; color: var(--muted); font-size: 11px; cursor: pointer; list-style: none; }
 .desktop-menubar summary::-webkit-details-marker { display: none; }
 .desktop-menubar > button:hover, .desktop-menubar summary:hover, .desktop-menubar details[open] summary { background: var(--panel-soft); color: var(--text); }
@@ -549,16 +549,21 @@ button:not(:disabled) { cursor: pointer; }
 .session-folder-controls button:focus-visible { outline: 1px solid var(--amber); }
 .app-shell .workspace { display: flex; flex-direction: column; min-height: 0; overflow: hidden; padding: 0; }
 .app-shell .workspace-heading, .app-shell .context-strip, .app-shell .right-rail, .app-shell .lower-grid, .app-shell .view-tabs, .app-shell .workspace-footer { display: none; }
-.desktop-session-tabs { display: flex; align-items: stretch; flex: 0 0 26px; height: 26px; gap: 2px; padding: 0 4px; border-bottom: 1px solid var(--line-strong); background: var(--panel); }
+.desktop-session-tabs { --tab-row-inset: 4px; display: flex; align-items: stretch; flex: 0 0 26px; height: 26px; gap: 2px; padding-inline: var(--tab-row-inset); border-bottom: 1px solid var(--line-strong); background: var(--panel); }
 .desktop-home-tab, .desktop-add-tab, .desktop-session-options { display: grid; place-items: center; flex: 0 0 29px; padding: 0; border: 1px solid transparent; border-bottom: 0; background: transparent; color: var(--muted); }
-.desktop-home-tab { margin-top: 3px; border-radius: 7px 7px 0 0; }
+.desktop-home-tab {
+  flex-basis: calc(29px + var(--tab-row-inset));
+  margin-inline-start: calc(-1 * var(--tab-row-inset));
+  border-top: 0;
+  border-inline-end-color: var(--line);
+}
 .desktop-home-tab.selected { border-color: var(--line-strong); background: var(--bg); color: var(--amber); }
-.desktop-add-tab { flex-basis: 24px; height: 19px; margin-top: 4px; border-color: var(--line); border-radius: 4px; }
+.desktop-add-tab { flex-basis: 24px; border-inline-color: var(--line); border-top: 0; }
 .desktop-session-options { margin-left: auto; color: var(--mint); }
 .desktop-session-tabs > button:hover { color: var(--amber); background: var(--amber-soft); }
 .desktop-session-tabs > button:focus-visible { outline: 1px solid var(--amber); outline-offset: -2px; }
 .app-shell .desktop-session-tabs .terminal-tab-strip { flex: 0 1 auto; min-width: 0; scrollbar-width: thin; }
-.app-shell .terminal-tab { min-width: 100px; max-width: 240px; margin-top: 3px; padding: 0 7px; border: 1px solid transparent; border-bottom: 0; border-radius: 6px 6px 0 0; font-size: 12px; gap: 5px; }
+.app-shell .terminal-tab { min-width: 100px; max-width: 240px; padding: 0 7px; border-inline: 1px solid transparent; border-block: 0; font-size: 12px; gap: 5px; }
 .app-shell .terminal-tab.selected {
   position: relative;
   border-color: var(--line-strong);
@@ -625,7 +630,7 @@ button:not(:disabled) { cursor: pointer; }
 .session-open-indicator.is-connecting { background: var(--amber); }
 .session-open-indicator.is-disconnected { background: transparent; border: 1px solid var(--muted); }
 .app-shell .sidebar { flex-basis: 164px; }
-.desktop-tool-tab { display: flex; align-items: center; gap: 9px; margin-top: 3px; padding: 0 6px; border: 1px solid var(--line-strong); border-bottom: 0; border-radius: 6px 6px 0 0; color: var(--amber); background: var(--bg); font-size: 10px; white-space: nowrap; }
+.desktop-tool-tab { display: flex; align-items: center; gap: 9px; padding: 0 6px; border-inline: 1px solid var(--line-strong); color: var(--amber); background: var(--bg); font-size: 10px; white-space: nowrap; }
 .desktop-tool-tab button { display: grid; place-items: center; width: 16px; height: 18px; padding: 0; border: 0; background: transparent; color: var(--muted); }
 .desktop-menu hr { width: 100%; margin: 4px 0; border: 0; border-top: 1px solid var(--line-strong); }
 .sidebar-file-browser { display: flex; flex: 1; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden; background: var(--panel); }
@@ -673,7 +678,7 @@ button:not(:disabled) { cursor: pointer; }
 .recovery-session { display: flex; align-items: center; gap: 9px; width: 100%; padding: 8px; border: 0; border-top: 1px solid var(--line); background: transparent; color: var(--text); text-align: left; font-size: 12px; }
 .recovery-session small { display: block; margin-top: 4px; font-size: 10px; color: var(--muted); }
 .recovery-session:hover { background: var(--mint-soft); }
-.sidebar-divider { flex: 0 0 5px; width: 5px; cursor: col-resize; touch-action: none; background: var(--panel); border-left: 1px solid var(--line); border-right: 1px solid var(--line); }
+.sidebar-divider { flex: 0 0 5px; width: 5px; cursor: col-resize; touch-action: none; background: var(--panel); border-left: 1px solid var(--workspace-divider); border-right: 1px solid var(--line); }
 .sidebar-divider:hover, .sidebar-divider:active, .sidebar-divider:focus-visible { background: var(--amber-soft); border-color: var(--amber); outline: 0; }
 .app-shell .sidebar { container-type: inline-size; }
 @container (min-width: 380px) {
@@ -700,12 +705,6 @@ button:not(:disabled) { cursor: pointer; }
 .quick-connect-simple .quick-connect-footer { gap: 10px; padding-top: 12px; }
 .quick-connect-simple .quick-connect-footer > span { font-family: inherit; font-size: 10px; }
 .terminal-login-container { position: relative; width: 100%; height: 100%; min-height: 0; }
-.terminal-disconnect-banner { position: absolute; z-index: 2; inset: auto 12px 12px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 16px; border: 1px solid var(--amber); border-radius: 6px; background: var(--panel); box-shadow: 0 4px 20px #0004; color: var(--text); font-size: 13px; }
-.terminal-disconnect-banner .primary-button { min-height: 38px; height: auto; padding: 8px 16px; font-size: 13px; cursor: pointer; }
-.terminal-disconnect-banner > div { display: grid; gap: 4px; }
-.terminal-disconnect-banner > div > span { color: var(--muted); font-size: 12px; }
-.terminal-disconnect-banner .primary-button:disabled { cursor: wait; opacity: .65; }
-.terminal-disconnect-banner .primary-button:focus-visible { outline: 2px solid var(--text); outline-offset: 3px; }
 .terminal-ssh-login { position: absolute; inset: 0; z-index: 3; padding: 12px; overflow: auto; font-family: "Conxol Terminal", Consolas, monospace; line-height: 1.2; }
 .terminal-ssh-login p { margin: 0 0 12px; }
 .terminal-ssh-login pre { margin: 0 0 12px; white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; }
@@ -1852,14 +1851,6 @@ body:has(.workspace-lock-card[open]) { overflow: hidden; }
 :root[data-palette="dark"] .session-activity-strip button { color: var(--activity-color, var(--muted)); }
 :root[data-palette="dark"] .session-activity-strip button:is(:hover, :focus-visible, [aria-pressed="true"]) { color: var(--activity-color, var(--amber)); }
 
-.terminal-more-actions { position: relative; }
-.terminal-more-actions > summary { display: grid; place-items: center; width: 22px; height: 22px; color: var(--faint); cursor: pointer; list-style: none; }
-.terminal-more-actions > summary::-webkit-details-marker { display: none; }
-.terminal-more-actions > summary:hover, .terminal-more-actions[open] > summary { color: var(--text); }
-.terminal-more-actions > summary:focus-visible { outline: 1px solid var(--mint); }
-.terminal-more-actions-popup { position: absolute; right: 0; top: 26px; z-index: 50; min-width: 190px; padding: 5px; border: 1px solid var(--line-strong); background: var(--panel-raised); box-shadow: 0 8px 24px #0006; }
-.app-shell .terminal-more-actions-popup button { display: flex; align-items: center; gap: 8px; width: 100%; height: 30px; padding: 0 8px; text-align: left; white-space: nowrap; }
-.terminal-more-actions-popup button:hover { background: var(--mint-soft); }
 .firewall-panel { display: flex; flex: 1; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden; color: var(--text); background: var(--panel); font-size: 11px; }
 .firewall-heading { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; padding: 6px 5px; border-bottom: 1px solid var(--line); }
 .firewall-heading > svg { flex: none; color: var(--mint); }

@@ -291,6 +291,7 @@ type TerminalViewportProps = {
   onTerminalDisposed: (workspaceId: string) => void;
   onSearchResults: (workspaceId: string, resultIndex: number, resultCount: number) => void;
   onTitleChange: (workspaceId: string, title: string) => void;
+  onLinkError: (error: string) => void;
 };
 
 type WorkspaceTerminal = {
@@ -744,7 +745,7 @@ async function saveTerminalOutput(content: string, fileName: string): Promise<vo
     }
 }
 
-function TerminalViewport({ exportHost, exportBookmark, label, colorTheme, workspaceId, instanceKey, remoteSessionId, remoteProtocol, localTarget, terminalAppearance, fontSize, font, scrollbackLines, cursorBlink, copyOnSelect, confirmMultilinePaste, rightClickToPaste, onStatusChange, onNativeTerminalId, onInput, onTerminalPaste, onSaveSelectionShortcut, onBranchSession, onTerminalReady, onTerminalDisposed, onSearchResults, onTitleChange }: TerminalViewportProps) {
+function TerminalViewport({ exportHost, exportBookmark, label, colorTheme, workspaceId, instanceKey, remoteSessionId, remoteProtocol, localTarget, terminalAppearance, fontSize, font, scrollbackLines, cursorBlink, copyOnSelect, confirmMultilinePaste, rightClickToPaste, onStatusChange, onNativeTerminalId, onInput, onTerminalPaste, onSaveSelectionShortcut, onBranchSession, onTerminalReady, onTerminalDisposed, onSearchResults, onTitleChange, onLinkError }: TerminalViewportProps) {
   const hostRef = useRef<HTMLDivElement>(null);
   const terminalIdRef = useRef<string | null>(null);
   const terminalRef = useRef<Terminal | null>(null);
@@ -875,7 +876,16 @@ function TerminalViewport({ exportHost, exportBookmark, label, colorTheme, works
     const terminalLinks = terminal.registerLinkProvider(createTerminalHttpLinkProvider(
       (bufferLineNumber) => terminal.buffer.active.getLine(bufferLineNumber),
       async (url) => {
-        if (await confirmAction(`Open this external URL?\n\n${url}`) && !disposed) window.open(url, "_blank", "noopener,noreferrer");
+        if (!await confirmAction(`Open this external URL?\n\n${url}`) || disposed || isWorkspaceLocked()) return;
+        if (!IS_TAURI) {
+          window.open(url, "_blank", "noopener,noreferrer");
+          return;
+        }
+        try {
+          await invoke("terminal_open_url", { url });
+        } catch (error) {
+          if (!disposed) onLinkError(String(error));
+        }
       },
     ));
     onTerminalReady(workspaceId, terminal, searchAddon);
@@ -1120,7 +1130,7 @@ function TerminalViewport({ exportHost, exportBookmark, label, colorTheme, works
       gpuRenderer?.dispose();
       terminal.dispose();
     };
-  }, [instanceKey, localTarget, onTerminalPaste, onInput, onNativeTerminalId, onSearchResults, onStatusChange, onTerminalDisposed, onTerminalReady, onTitleChange, remoteProtocol, remoteSessionId, workspaceId]);
+  }, [instanceKey, localTarget, onTerminalPaste, onInput, onLinkError, onNativeTerminalId, onSearchResults, onStatusChange, onTerminalDisposed, onTerminalReady, onTitleChange, remoteProtocol, remoteSessionId, workspaceId]);
 
   useEffect(() => {
     // Renaming a pane updates its input name without restarting its session.
@@ -1618,24 +1628,6 @@ function App() {
     setQuickConnectOpen(true);
   }, [remoteProtocol, remoteSessionId, setQuickConnectOpen]);
 
-  const startMacroRecording = useCallback(() => {
-    if (!selectedTerminalId || !activeTerminal) return;
-    if (macroRunRef.current) {
-      setConnectionError("Stop the running macro before recording terminal input.");
-      return;
-    }
-    if (!nativeTerminalIdsRef.current.has(selectedTerminalId)) {
-      setConnectionError("The selected terminal is not ready for recording yet.");
-      return;
-    }
-    const next = { terminalId: selectedTerminalId, terminalLabel: activeTerminal.label, actions: [], textBytes: 0 };
-    macroRecordingRef.current = next;
-    setMacroRecording(next);
-    setRecordedMacroDraft(null);
-    setConnectionError(null);
-    setSessionNotice(`Recording input from “${activeTerminal.label}”. Stop recording to review it as a macro.`);
-  }, [activeTerminal, selectedTerminalId]);
-
   const stopMacroRecording = useCallback(() => {
     const recording = macroRecordingRef.current;
     if (!recording) return;
@@ -1952,8 +1944,8 @@ function App() {
     requestTerminalFocus(selectedTerminalIdRef.current);
   }, [requestTerminalFocus]);
 
-  const copyTerminalSelection = useCallback(async () => {
-    const selection = terminalInstancesRef.current.get(selectedTerminalIdRef.current)?.terminal.getSelection() ?? "";
+  const copyTerminalSelection = useCallback(async (terminalId: string) => {
+    const selection = terminalInstancesRef.current.get(terminalId)?.terminal.getSelection() ?? "";
     if (!selection) {
       setConnectionError("Select terminal text before copying.");
       return;
@@ -1973,14 +1965,14 @@ function App() {
 
   const terminalExportGate = useRef(false);
   const [terminalExportBusy, setTerminalExportBusy] = useState(false);
-  const exportTerminalOutput = useCallback(async () => {
+  const exportTerminalOutput = useCallback(async (terminalId: string) => {
     if (isWorkspaceLocked() || terminalExportGate.current) return;
-    const terminal = terminalInstancesRef.current.get(selectedTerminalIdRef.current)?.terminal;
+    const terminal = terminalInstancesRef.current.get(terminalId)?.terminal;
     if (!terminal) return;
     terminalExportGate.current = true;
     setTerminalExportBusy(true);
     try {
-      const tab = terminalTabs.find(item => item.id === selectedTerminalIdRef.current);
+      const tab = terminalTabs.find(item => item.id === terminalId);
       const bookmark = savedSessions.find(item => item.id === tab?.shortcutDeviceId);
       await saveTerminalOutput(terminalOutputText(terminal.buffer.active), terminalOutputFilename(tab?.remoteHost, bookmark?.name ?? tab?.customName));
     } catch (error) {
@@ -1991,14 +1983,14 @@ function App() {
     }
   }, [terminalTabs, savedSessions]);
 
-  const clearTerminalScrollback = useCallback(() => {
-    const instance = terminalInstancesRef.current.get(selectedTerminalIdRef.current);
+  const clearTerminalScrollback = useCallback((terminalId: string) => {
+    const instance = terminalInstancesRef.current.get(terminalId);
     if (!instance) return;
     instance.searchAddon.clearDecorations();
     instance.terminal.clearSelection();
     instance.terminal.clear();
-    setTerminalSearchResult({ resultIndex: -1, resultCount: 0 });
-    setSessionNotice("Cleared the active terminal scrollback. The process remains connected.");
+    if (terminalId === selectedTerminalIdRef.current) setTerminalSearchResult({ resultIndex: -1, resultCount: 0 });
+    setSessionNotice("Cleared the terminal scrollback. The process remains connected.");
   }, []);
 
   useEffect(() => {
@@ -2134,11 +2126,11 @@ function App() {
     terminalInstancesRef.current.get(selectedTerminalIdRef.current)?.terminal.focus();
   }, []);
 
-  const openSplit = useCallback((direction: Exclude<SplitDirection, "none">) => {
-    const firstId = selectedTerminalId;
+  const openSplit = useCallback((direction: Exclude<SplitDirection, "none">, firstId = selectedTerminalId) => {
     if (!firstId) return;
-    if (!firstId) return;
-    const visibleIds = new Set(layoutTerminalIds(terminalLayout));
+    const liveIds = new Set(terminalTabs.map(tab => tab.id));
+    const targetLayout = selectTerminalLayout(terminalLayout, rememberedTerminalLayouts.current, firstId, liveIds);
+    const visibleIds = new Set(layoutTerminalIds(targetLayout));
     let second = terminalTabs.find((terminal) => terminal.id !== firstId && !visibleIds.has(terminal.id));
     if (!second) {
       second = createWorkspaceTerminal();
@@ -2146,9 +2138,11 @@ function App() {
     }
     const newSplit: TerminalLayoutNode = { kind: "split", direction, ratio: 50, first: { kind: "pane", terminalId: firstId }, second: { kind: "pane", terminalId: second.id } };
     setTerminalLayout((current) => {
-      const path = findLayoutPath(current, firstId);
-      return path ? replaceLayoutNode(current, path, newSplit) : newSplit;
+      const layout = selectTerminalLayout(current, rememberedTerminalLayouts.current, firstId, liveIds);
+      const path = findLayoutPath(layout, firstId);
+      return path ? replaceLayoutNode(layout, path, newSplit) : newSplit;
     });
+    setActiveTerminalId(firstId);
     setActiveView("terminal");
   }, [selectedTerminalId, terminalLayout, terminalTabs]);
 
@@ -2978,12 +2972,10 @@ function App() {
   }, [connectSavedSessionRequest, openSavedLocalSession]);
 
   const reconnectBusyRef = useRef(false);
-  const [reconnectBusy, setReconnectBusy] = useState(false);
-  const reconnectSelectedTerminal = useCallback(async (terminalId?: string) => {
-    const terminal = terminalTabsRef.current.find(item => item.id === (terminalId ?? selectedTerminalIdRef.current));
+  const reconnectSelectedTerminal = useCallback(async () => {
+    const terminal = terminalTabsRef.current.find(item => item.id === selectedTerminalIdRef.current);
     if (reconnectBusyRef.current || isWorkspaceLocked() || !terminal || !canReconnectTerminal(terminal.remoteProtocol, terminal.status, terminal.connecting)) return;
     reconnectBusyRef.current = true;
-    setReconnectBusy(true);
     setConnectionError(null);
     try {
       if (terminal.remoteProtocol && terminal.remoteSessionId && !terminal.sharedSshParentId) {
@@ -3000,7 +2992,6 @@ function App() {
       setConnectionError(String(error));
     } finally {
       reconnectBusyRef.current = false;
-      setReconnectBusy(false);
     }
   }, [connectSavedSession, savedSessions, setQuickConnectOpen]);
 
@@ -4128,19 +4119,13 @@ function App() {
   const activeTunnelCount = tunnels.filter((tunnel) => !["stopped", "failed"].includes(tunnel.state)).length;
 
   const renderTerminalPane = useCallback((terminal: WorkspaceTerminal) => {
-    const viewport = terminal.connecting ? null : <TerminalViewport exportHost={terminal.remoteHost} exportBookmark={savedSessions.find(item => item.id === terminal.shortcutDeviceId)?.name ?? terminal.customName ?? null} label={terminal.label} colorTheme={colorTheme} workspaceId={terminal.id} instanceKey={terminal.instanceKey} remoteSessionId={terminal.remoteSessionId} remoteProtocol={terminal.remoteProtocol} localTarget={terminal.localTarget} terminalAppearance={settings.terminal} fontSize={settings.appearance.fontSize} font={settings.appearance.terminalFont} scrollbackLines={settings.terminal.scrollbackLines} cursorBlink={settings.terminal.cursorBlink} copyOnSelect={settings.terminal.copyOnSelect} confirmMultilinePaste={settings.general.confirmMultilinePaste} rightClickToPaste={settings.general.rightClickToPaste} onStatusChange={handleTerminalStatus} onNativeTerminalId={handleNativeTerminalId} onInput={handleTerminalInput} onTerminalPaste={handleTerminalPaste} onSaveSelectionShortcut={saveSelectionShortcut} onBranchSession={branchSession} onTerminalReady={handleTerminalReady} onTerminalDisposed={handleTerminalDisposed} onSearchResults={handleSearchResults} onTitleChange={handleTerminalTitle} />;
+    const viewport = terminal.connecting ? null : <TerminalViewport exportHost={terminal.remoteHost} exportBookmark={savedSessions.find(item => item.id === terminal.shortcutDeviceId)?.name ?? terminal.customName ?? null} label={terminal.label} colorTheme={colorTheme} workspaceId={terminal.id} instanceKey={terminal.instanceKey} remoteSessionId={terminal.remoteSessionId} remoteProtocol={terminal.remoteProtocol} localTarget={terminal.localTarget} terminalAppearance={settings.terminal} fontSize={settings.appearance.fontSize} font={settings.appearance.terminalFont} scrollbackLines={settings.terminal.scrollbackLines} cursorBlink={settings.terminal.cursorBlink} copyOnSelect={settings.terminal.copyOnSelect} confirmMultilinePaste={settings.general.confirmMultilinePaste} rightClickToPaste={settings.general.rightClickToPaste} onStatusChange={handleTerminalStatus} onNativeTerminalId={handleNativeTerminalId} onInput={handleTerminalInput} onTerminalPaste={handleTerminalPaste} onSaveSelectionShortcut={saveSelectionShortcut} onBranchSession={branchSession} onTerminalReady={handleTerminalReady} onTerminalDisposed={handleTerminalDisposed} onSearchResults={handleSearchResults} onTitleChange={handleTerminalTitle} onLinkError={setConnectionError} />;
     return <div className="terminal-login-container">
       <div hidden={detachedIds.has(terminal.id)} style={{ height: "100%" }}>{viewport}</div>
       {detachedIds.has(terminal.id) && <div className="terminal-detached-notice"><span>This session is open in another window.</span><button type="button" className="outline-button" onClick={() => void returnTerminal(terminal.id)}>Return to main window</button></div>}
       {terminal.authentication && <TerminalSshLogin authentication={terminal.authentication} connecting={terminal.connecting ?? false} label={terminal.label} colorTheme={colorTheme} terminalAppearance={settings.terminal} fontSize={settings.appearance.fontSize} />}
-      {canReconnectTerminal(terminal.remoteProtocol, terminal.status, terminal.connecting) && <div className="terminal-disconnect-banner" aria-label={`${terminal.label} disconnected`}>
-        <div><strong role="status">Session disconnected</strong><span>Click Reconnect or press Enter, Space, or R to reconnect.</span></div>
-        <button type="button" className="primary-button" disabled={reconnectBusy} onClick={() => void reconnectSelectedTerminal(terminal.id)}>
-          <RefreshCw size={16} aria-hidden="true" />{reconnectBusy ? "Reconnecting…" : "Reconnect"}
-        </button>
-      </div>}
     </div>;
-  }, [colorTheme, detachedIds, savedSessions, saveSelectionShortcut, branchSession, handleTerminalPaste, handleNativeTerminalId, handleSearchResults, handleTerminalDisposed, handleTerminalInput, handleTerminalReady, handleTerminalStatus, handleTerminalTitle, reconnectBusy, reconnectSelectedTerminal, settings.appearance.fontSize, settings.appearance.terminalFont, settings.general.confirmMultilinePaste, settings.general.rightClickToPaste, settings.terminal]);
+  }, [colorTheme, detachedIds, savedSessions, saveSelectionShortcut, branchSession, handleTerminalPaste, handleNativeTerminalId, handleSearchResults, handleTerminalDisposed, handleTerminalInput, handleTerminalReady, handleTerminalStatus, handleTerminalTitle, settings.appearance.fontSize, settings.appearance.terminalFont, settings.general.confirmMultilinePaste, settings.general.rightClickToPaste, settings.terminal]);
 
   const firewallTerminalId = IS_TAURI && activeView === "terminal" && remoteProtocol === "ssh" && terminalStatus === "connected" ? remoteSessionId : null;
   async function openFirewallWindow() {
@@ -4392,6 +4377,20 @@ function App() {
             <button className={`desktop-home-tab ${activeView === "home" ? "selected" : ""}`} aria-label="Home" aria-pressed={activeView === "home"} title="Home" onClick={() => setActiveView("home")}><Home size={15} /></button>
                     <ReorderableTerminalTabs tabs={terminalTabs} detachedIds={detachedIds}
                       activeId={activeView === "terminal" ? selectedTerminalId : undefined}
+                      terminalActions={id => [
+                        { label: "Search terminal", icon: <Search size={13} aria-hidden="true" />, run: () => {
+                          setActiveTerminalId(id);
+                          setTerminalLayout(current => selectTerminalLayout(current, rememberedTerminalLayouts.current, id, new Set(terminalTabs.map(tab => tab.id))));
+                          openTerminalSearch();
+                        } },
+                        { label: "Copy selection", icon: <Copy size={13} aria-hidden="true" />, run: () => void copyTerminalSelection(id) },
+                        { label: terminalExportBusy ? "Saving…" : "Export as text",
+                          icon: <Download size={13} aria-hidden="true" />,
+                          disabled: terminalExportBusy || !terminalInstancesRef.current.has(id), run: () => void exportTerminalOutput(id) },
+                        { label: "Clear terminal scrollback", icon: <Trash2 size={13} aria-hidden="true" />, run: () => clearTerminalScrollback(id) },
+                        { label: "Split right", icon: <PanelRight size={13} aria-hidden="true" />, run: () => openSplit("right", id) },
+                        { label: "Split down", icon: <PanelBottom size={13} aria-hidden="true" />, run: () => openSplit("down", id) },
+                      ]}
                       onRename={id => { void renameTerminalTab(id); }}
                       onColor={(id, tabColor) => setTerminalTabs(current => current.map(tab => tab.id === id ? { ...tab, tabColor } : tab))}
                       onTogglePin={id => setTerminalTabs(current => {
@@ -4420,36 +4419,28 @@ function App() {
                       const tabTitle = terminal.tabName ?? (IS_ANDROID ? mobileTitle : terminal.label);
 
                       return (
-                        <div key={terminal.id} data-terminal-tab-id={terminal.id} className={`terminal-tab ${selected && activeView === "terminal" ? "selected" : ""}`}>
-                          <button type="button" className="terminal-tab-select" aria-pressed={selected && activeView === "terminal"} onClick={() => { setActiveTerminalId(terminal.id); setTerminalLayout(current => selectTerminalLayout(current, rememberedTerminalLayouts.current, terminal.id, new Set(terminalTabs.map(item => item.id)))); setActiveView("terminal"); requestTerminalFocus(terminal.id); }}>
+                        <div key={terminal.id} data-terminal-tab-id={terminal.id} className={`terminal-tab ${selected && activeView === "terminal" ? "selected" : ""}`} onClick={() => {
+                          setActiveTerminalId(terminal.id);
+                          setTerminalLayout(current => selectTerminalLayout(current, rememberedTerminalLayouts.current, terminal.id, new Set(terminalTabs.map(item => item.id))));
+                          setActiveView("terminal");
+                          requestTerminalFocus(terminal.id);
+                        }}>
+                          <button type="button" className="terminal-tab-select" aria-pressed={selected && activeView === "terminal"}>
                             <span className={`terminal-tab-dot terminal-tab-dot-${terminal.status}`} />
                             <span title={terminal.pinned ? `Pinned: ${tabTitle}` : tabTitle}>{terminal.pinned && <Pin className="terminal-tab-pin" size={12} aria-label="Pinned" />}{tabTitle}</span>
                             <span className="terminal-tab-meta">{terminal.status === "connected" ? (terminal.remoteHost ? terminal.remoteProtocol : "local") : terminal.status}</span>
                           </button>
-                          <button type="button" className="terminal-tab-close" aria-label={`Close ${tabTitle}`} title={`Close ${tabTitle}`} onClick={() => { closeTerminal(terminal.id); requestAnimationFrame(() => document.querySelector<HTMLButtonElement>(".terminal-tab.selected .terminal-tab-select")?.focus()); }}><X size={13} /></button>
+                          <button type="button" className="terminal-tab-close" aria-label={`Close ${tabTitle}`} title={`Close ${tabTitle}`} onClick={event => {
+                            event.stopPropagation();
+                            closeTerminal(terminal.id);
+                            requestAnimationFrame(() => document.querySelector<HTMLButtonElement>(".terminal-tab.selected .terminal-tab-select")?.focus());
+                          }}><X size={13} /></button>
                           {terminal.tabColor && <span className="terminal-tab-color" style={{ backgroundColor: terminal.tabColor }} />}
                         </div>
                       );
                     })}</ReorderableTerminalTabs>
             {activeView !== "home" && activeView !== "terminal" && <div className="desktop-tool-tab"><span>{activeView === "files" ? "Remote files" : activeView[0].toUpperCase() + activeView.slice(1)}</span><button aria-label="Close tool" onClick={() => setActiveView(selectedTerminalId ? "terminal" : "home")}><X size={12} /></button></div>}
             <button className="desktop-add-tab" aria-label={settings.general.tabPlusSavedSessions ? "Open saved session" : "New session"} title={settings.general.tabPlusSavedSessions ? "Open saved session" : "New session"} onClick={() => settings.general.tabPlusSavedSessions ? setSavedSessionPickerOpen(true) : setQuickConnectOpen(true)}><Plus size={14} /></button>
-            {activeView === "terminal" && (<div className="terminal-toolbar">
-                  <div className="terminal-toolbar-actions">
-                    <button type="button" aria-label="Search terminal" title="Search terminal" onClick={openTerminalSearch}><Search size={14} /></button>
-                    <button type="button" aria-label="Copy terminal selection" title="Copy selected terminal text" onClick={() => void copyTerminalSelection()}><Copy size={14} /></button>
-                    <button type="button" aria-label="Export terminal output as text" title={terminalExportBusy ? "Saving terminal output…" : "Export terminal output as text"} disabled={terminalExportBusy || !terminalTabs.some(tab => tab.id === selectedTerminalId && !tab.connecting)} onClick={() => void exportTerminalOutput()}><Download size={14} /></button>
-                    <button type="button" aria-label="Clear terminal scrollback" title="Clear terminal scrollback" onClick={clearTerminalScrollback}><Trash2 size={14} /></button>
-                    <details className="terminal-more-actions" onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) event.currentTarget.open = false; }} onKeyDown={event => { if (event.key === "Escape") { event.currentTarget.open = false; event.currentTarget.querySelector("summary")?.focus(); } }}>
-                      <summary aria-label="More terminal actions" title="More terminal actions"><MoreHorizontal size={16} /></summary>
-                      <div className="terminal-more-actions-popup" onClick={event => { const button = (event.target as HTMLElement).closest("button"); if (button) event.currentTarget.closest("details")?.removeAttribute("open"); }}>
-                        <button type="button" onClick={() => openSplit("right")}><PanelRight size={14} />Split right</button>
-                        <button type="button" onClick={() => openSplit("down")}><PanelBottom size={14} />Split down</button>
-                        <button type="button" onClick={() => setBroadcastOpen(true)}><Radio size={14} />{broadcastEnabled ? `Broadcast (${broadcastTargetIds.length} targets)` : "Broadcast input"}</button>
-                        <button type="button" onClick={macroRecording ? stopMacroRecording : startMacroRecording}><Radio size={14} />{macroRecording ? "Stop macro recording" : "Record macro"}</button>
-                      </div>
-                    </details>
-                  </div>
-                  </div>)}
             <button className="desktop-session-options" aria-label="Terminal tools" title="Terminal tools" onClick={() => setPaletteOpen(true)}><MoreHorizontal size={16} /></button>
           </div>
           <div className="workspace-grid" id="workspace-view-panel" role="region" aria-label={`${activeView} workspace`} tabIndex={0}>
